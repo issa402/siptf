@@ -257,7 +257,9 @@ class ReconciliationTests(unittest.TestCase):
         cloudwatch = FakeCloudWatch()
         env = {
             "PREFIX_LIST_ID": "pl-0123456789abcdef0",
-            "IP_TOPIC_ARN": "arn:expected",
+            "IP_TOPIC_ARN": (
+                "arn:aws:sns:us-east-1:806199016981:AmazonIpSpaceChanged"
+            ),
             "DRY_RUN": "true",
             "MAX_REMOVAL_PERCENT": "10",
         }
