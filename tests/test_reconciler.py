@@ -1,0 +1,279 @@
+"""Tests for the IPv4 Global Accelerator prefix-list reconciler."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+
+MODULE_PATH = Path(__file__).parents[1] / "lambda" / "reconciler.py"
+SPEC = importlib.util.spec_from_file_location("reconciler", MODULE_PATH)
+reconciler = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(reconciler)
+
+
+def feed(*prefixes):
+    """Build a minimal AWS IP-ranges publication for a test."""
+    return json.dumps(
+        {
+            "syncToken": "1796500000",
+            "createDate": "2026-12-06-00-00-00",
+            "prefixes": list(prefixes),
+            "ipv6_prefixes": [
+                {
+                    "ipv6_prefix": "2001:db8::/48",
+                    "region": "GLOBAL",
+                    "service": "GLOBALACCELERATOR",
+                    "network_border_group": "GLOBAL",
+                }
+            ],
+        }
+    ).encode()
+
+
+def record(cidr, service="GLOBALACCELERATOR"):
+    return {
+        "ip_prefix": cidr,
+        "region": "GLOBAL",
+        "service": service,
+        "network_border_group": "GLOBAL",
+    }
+
+
+class FakePaginator:
+    def __init__(self, ec2):
+        self.ec2 = ec2
+
+    def paginate(self, **kwargs):
+        self.ec2.target_versions.append(kwargs["TargetVersion"])
+        return [{"Entries": [{"Cidr": cidr} for cidr in sorted(self.ec2.entries)]}]
+
+
+class FakeEC2:
+    """Immediate, in-memory model of the EC2 prefix-list APIs used by Lambda."""
+
+    def __init__(self, entries=(), max_entries=20):
+        self.entries = set(entries)
+        self.max_entries = max_entries
+        self.version = 1
+        self.modify_calls = []
+        self.target_versions = []
+
+    def describe_managed_prefix_lists(self, **kwargs):
+        return {
+            "PrefixLists": [
+                {
+                    "PrefixListId": kwargs["PrefixListIds"][0],
+                    "AddressFamily": "IPv4",
+                    "MaxEntries": self.max_entries,
+                    "Version": self.version,
+                    "State": "modify-complete",
+                }
+            ]
+        }
+
+    def get_paginator(self, name):
+        if name != "get_managed_prefix_list_entries":
+            raise AssertionError(name)
+        return FakePaginator(self)
+
+    def modify_managed_prefix_list(self, **request):
+        if request["CurrentVersion"] != self.version:
+            raise RuntimeError("stale version")
+        self.modify_calls.append(request)
+        self.entries.update(item["Cidr"] for item in request.get("AddEntries", []))
+        self.entries.difference_update(
+            item["Cidr"] for item in request.get("RemoveEntries", [])
+        )
+        self.version += 1
+        return {"PrefixList": {"Version": self.version}}
+
+
+class FakeCloudWatch:
+    def __init__(self):
+        self.calls = []
+
+    def put_metric_data(self, **request):
+        self.calls.append(request)
+
+
+class FakeContext:
+    def get_remaining_time_in_millis(self):
+        return 120_000
+
+
+class FeedTests(unittest.TestCase):
+    def test_extracts_only_global_accelerator_ipv4(self):
+        raw = feed(
+            record("3.2.1.0/24"),
+            record("192.0.2.0/24", service="EC2"),
+            record("3.2.2.0/24"),
+        )
+
+        self.assertEqual(
+            reconciler.parse_global_accelerator_ipv4(raw),
+            {"3.2.1.0/24", "3.2.2.0/24"},
+        )
+
+    def test_rejects_publication_without_valid_sync_token(self):
+        raw = json.dumps(
+            {"syncToken": 123, "createDate": "date", "prefixes": [record("3.2.1.0/24")]}
+        ).encode()
+
+        with self.assertRaisesRegex(ValueError, "syncToken"):
+            reconciler.parse_global_accelerator_ipv4(raw)
+
+    def test_rejects_empty_global_accelerator_set(self):
+        with self.assertRaisesRegex(ValueError, "zero"):
+            reconciler.parse_global_accelerator_ipv4(feed(record("192.0.2.0/24", "EC2")))
+
+    def test_rejects_noncanonical_or_default_route(self):
+        for cidr in ("3.2.1.1/24", "0.0.0.0/0"):
+            with self.subTest(cidr=cidr), self.assertRaises(ValueError):
+                reconciler.parse_global_accelerator_ipv4(feed(record(cidr)))
+
+
+class PlanTests(unittest.TestCase):
+    def test_calculates_additions_and_removals(self):
+        plan = reconciler.build_plan(
+            current={"10.0.0.0/24", "10.0.1.0/24"},
+            desired={"10.0.1.0/24", "10.0.2.0/24"},
+            max_entries=10,
+            max_removal_percent=50,
+        )
+
+        self.assertEqual(plan.additions, {"10.0.2.0/24"})
+        self.assertEqual(plan.removals, {"10.0.0.0/24"})
+        self.assertFalse(plan.removal_blocked)
+
+    def test_blocks_removal_above_threshold(self):
+        plan = reconciler.build_plan(
+            current={"10.0.0.0/24", "10.0.1.0/24"},
+            desired={"10.0.2.0/24"},
+            max_entries=10,
+            max_removal_percent=10,
+        )
+
+        self.assertTrue(plan.removal_blocked)
+
+    def test_rejects_add_before_remove_capacity_overflow(self):
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            reconciler.build_plan(
+                current={"10.0.0.0/24", "10.0.1.0/24"},
+                desired={"10.0.1.0/24", "10.0.2.0/24"},
+                max_entries=2,
+                max_removal_percent=50,
+            )
+
+    def test_batches_deterministically(self):
+        values = {f"10.0.{number}.0/24" for number in range(5)}
+        batches = list(reconciler.batches(values, size=2))
+
+        self.assertEqual([len(batch) for batch in batches], [2, 2, 1])
+        self.assertEqual([item for batch in batches for item in batch], sorted(values))
+
+
+class ReconciliationTests(unittest.TestCase):
+    def setUp(self):
+        self.cloudwatch = FakeCloudWatch()
+        self.context = FakeContext()
+
+    def test_dry_run_does_not_modify_prefix_list(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24"})
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired={"10.0.1.0/24"},
+            dry_run=True,
+            max_removal_percent=100,
+        )
+
+        self.assertEqual(ec2.modify_calls, [])
+        self.assertEqual(result.remaining_drift, 2)
+
+    def test_adds_before_removing_and_verifies_versions(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24"})
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired={"10.0.1.0/24"},
+            dry_run=False,
+            max_removal_percent=100,
+        )
+
+        self.assertIn("AddEntries", ec2.modify_calls[0])
+        self.assertIn("RemoveEntries", ec2.modify_calls[1])
+        self.assertEqual(ec2.entries, {"10.0.1.0/24"})
+        self.assertEqual(result.remaining_drift, 0)
+        self.assertEqual(ec2.target_versions, [1, 2, 3])
+
+    def test_removal_hold_still_allows_additions(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24", "10.0.1.0/24"})
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired={"10.0.2.0/24"},
+            dry_run=False,
+            max_removal_percent=10,
+        )
+
+        self.assertEqual(len(ec2.modify_calls), 1)
+        self.assertIn("AddEntries", ec2.modify_calls[0])
+        self.assertEqual(result.remaining_drift, 2)
+        self.assertTrue(result.removal_blocked)
+
+    def test_rejects_unexpected_event(self):
+        with self.assertRaisesRegex(ValueError, "trigger"):
+            reconciler.validate_event({"anything": "else"}, "arn:expected")
+
+    def test_accepts_daily_and_expected_sns_events(self):
+        self.assertEqual(
+            reconciler.validate_event({"trigger": "daily-compliance"}, "arn:expected"),
+            "daily",
+        )
+        event = {
+            "Records": [
+                {
+                    "EventSource": "aws:sns",
+                    "Sns": {"TopicArn": "arn:expected"},
+                }
+            ]
+        }
+        self.assertEqual(reconciler.validate_event(event, "arn:expected"), "sns")
+
+    def test_handler_downloads_current_feed_for_either_trigger(self):
+        ec2 = FakeEC2(entries={"3.2.1.0/24"})
+        cloudwatch = FakeCloudWatch()
+        env = {
+            "PREFIX_LIST_ID": "pl-0123456789abcdef0",
+            "IP_TOPIC_ARN": "arn:expected",
+            "DRY_RUN": "true",
+            "MAX_REMOVAL_PERCENT": "10",
+        }
+
+        with patch.dict(os.environ, env, clear=True):
+            result = reconciler.run(
+                {"trigger": "daily-compliance"},
+                FakeContext(),
+                ec2=ec2,
+                cloudwatch=cloudwatch,
+                downloader=lambda: feed(record("3.2.1.0/24")),
+            )
+
+        self.assertEqual(result.remaining_drift, 0)
+        self.assertEqual(cloudwatch.calls[-1]["Namespace"], "SFTP/GAAllowlist")
+
+
+if __name__ == "__main__":
+    unittest.main()
