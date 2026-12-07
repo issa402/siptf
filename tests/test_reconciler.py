@@ -104,6 +104,11 @@ class FakeContext:
         return 120_000
 
 
+class ExpiringContext:
+    def get_remaining_time_in_millis(self):
+        return 20_000
+
+
 class FeedTests(unittest.TestCase):
     def test_extracts_only_global_accelerator_ipv4(self):
         raw = feed(
@@ -233,6 +238,45 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result.remaining_drift, 2)
         self.assertTrue(result.removal_blocked)
 
+    def test_reconciles_more_than_one_ec2_api_batch(self):
+        desired = {f"10.0.{number}.0/24" for number in range(105)}
+        ec2 = FakeEC2(max_entries=120)
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired=desired,
+            dry_run=False,
+            max_removal_percent=10,
+        )
+
+        self.assertEqual([len(call["AddEntries"]) for call in ec2.modify_calls], [100, 5])
+        self.assertEqual(result.remaining_drift, 0)
+
+    def test_times_out_instead_of_waiting_on_stuck_prefix_list(self):
+        ec2 = FakeEC2()
+        original_describe = ec2.describe_managed_prefix_lists
+
+        def pending(**kwargs):
+            response = original_describe(**kwargs)
+            response["PrefixLists"][0]["State"] = "modify-in-progress"
+            return response
+
+        ec2.describe_managed_prefix_lists = pending
+
+        with self.assertRaisesRegex(TimeoutError, "Insufficient"):
+            reconciler.reconcile(
+                ec2=ec2,
+                cloudwatch=self.cloudwatch,
+                context=ExpiringContext(),
+                prefix_list_id="pl-0123456789abcdef0",
+                desired={"10.0.0.0/24"},
+                dry_run=False,
+                max_removal_percent=10,
+            )
+
     def test_rejects_unexpected_event(self):
         with self.assertRaisesRegex(ValueError, "trigger"):
             reconciler.validate_event({"anything": "else"}, "arn:expected")
@@ -275,6 +319,58 @@ class ReconciliationTests(unittest.TestCase):
 
         self.assertEqual(result.remaining_drift, 0)
         self.assertEqual(cloudwatch.calls[-1]["Namespace"], "SFTP/GAAllowlist")
+        metric_names = {
+            item["MetricName"] for item in cloudwatch.calls[-1]["MetricData"]
+        }
+        self.assertIn("DailyCheckCompleted", metric_names)
+
+    def test_rejects_similar_but_unexpected_aws_topic(self):
+        env = {
+            "PREFIX_LIST_ID": "pl-0123456789abcdef0",
+            "IP_TOPIC_ARN": "arn:aws:sns:us-east-1:806199016981:OtherTopic",
+            "DRY_RUN": "true",
+            "MAX_REMOVAL_PERCENT": "10",
+        }
+
+        with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(
+            ValueError, "IP_TOPIC_ARN"
+        ):
+            reconciler.run(
+                {"trigger": "daily-compliance"},
+                FakeContext(),
+                ec2=FakeEC2(),
+                cloudwatch=FakeCloudWatch(),
+                downloader=lambda: feed(record("3.2.1.0/24")),
+            )
+
+    def test_sns_run_does_not_publish_daily_heartbeat(self):
+        topic = "arn:aws:sns:us-east-1:806199016981:AmazonIpSpaceChanged"
+        env = {
+            "PREFIX_LIST_ID": "pl-0123456789abcdef0",
+            "IP_TOPIC_ARN": topic,
+            "DRY_RUN": "true",
+            "MAX_REMOVAL_PERCENT": "10",
+        }
+        event = {
+            "Records": [
+                {"EventSource": "aws:sns", "Sns": {"TopicArn": topic}}
+            ]
+        }
+        cloudwatch = FakeCloudWatch()
+
+        with patch.dict(os.environ, env, clear=True):
+            reconciler.run(
+                event,
+                FakeContext(),
+                ec2=FakeEC2(entries={"3.2.1.0/24"}),
+                cloudwatch=cloudwatch,
+                downloader=lambda: feed(record("3.2.1.0/24")),
+            )
+
+        metric_names = {
+            item["MetricName"] for item in cloudwatch.calls[-1]["MetricData"]
+        }
+        self.assertNotIn("CheckCompleted", metric_names)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,22 @@
+# Replace these examples with approved Shared File Services account values.
+account_id = "123456789012"
+region     = "us-east-1"
+
+name = "sftp-global-accelerator-ipv4"
+
+# Recalculate from the current AWS feed and confirm the security-group quota.
+# The full maximum counts against every security group that references the list.
+max_entries = 200
+
+# Start read-only and unattached.
+dry_run                            = true
+security_group_ids                 = []
+security_group_attachment_approved = false
+
+# Optional existing responder topic in the same account and Region.
+alarm_topic_arn = null
+
+tags = {
+  Environment = "production"
+  Service     = "shared-file-services"
+}

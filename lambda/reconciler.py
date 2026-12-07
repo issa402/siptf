@@ -13,6 +13,7 @@ import urllib.request
 
 
 FEED_URL = "https://ip-ranges.amazonaws.com/ip-ranges.json"
+IP_TOPIC_ARN = "arn:aws:sns:us-east-1:806199016981:AmazonIpSpaceChanged"
 MAX_FEED_BYTES = 16 * 1024 * 1024
 MAX_API_BATCH = 100
 METRIC_NAMESPACE = "SFTP/GAAllowlist"
@@ -230,14 +231,16 @@ def _publish_metrics(
     prefix_list_id: str,
     result: Result,
     capacity_utilization: float,
+    daily: bool,
 ) -> None:
     """Publish drift, safety, capacity, and heartbeat metrics for alarms."""
     values = {
         "DriftCount": result.remaining_drift,
         "RemovalBlocked": int(result.removal_blocked),
         "CapacityUtilization": capacity_utilization,
-        "CheckCompleted": 1,
     }
+    if daily:
+        values["DailyCheckCompleted"] = 1
     cloudwatch.put_metric_data(
         Namespace=METRIC_NAMESPACE,
         MetricData=[
@@ -261,6 +264,7 @@ def reconcile(
     desired: set[str],
     dry_run: bool,
     max_removal_percent: int,
+    daily: bool = False,
 ) -> Result:
     """Reconcile desired CIDRs, adding before conditionally removing entries."""
     metadata, current = _snapshot(ec2, prefix_list_id, context)
@@ -312,6 +316,7 @@ def reconcile(
         prefix_list_id,
         result,
         plan.capacity_utilization,
+        daily,
     )
     return result
 
@@ -343,7 +348,7 @@ def _configuration() -> tuple[str, str, bool, int]:
 
     if not PREFIX_LIST_ID_PATTERN.fullmatch(prefix_list_id):
         raise ValueError("PREFIX_LIST_ID is invalid")
-    if not topic_arn.startswith("arn:aws:sns:us-east-1:806199016981:"):
+    if topic_arn != IP_TOPIC_ARN:
         raise ValueError("IP_TOPIC_ARN is invalid")
     if dry_run_value not in {"true", "false"}:
         raise ValueError("DRY_RUN must be true or false")
@@ -376,6 +381,7 @@ def run(
         desired=desired,
         dry_run=dry_run,
         max_removal_percent=max_removal_percent,
+        daily=trigger == "daily",
     )
 
 

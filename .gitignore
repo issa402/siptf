@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.coverage
+htmlcov/
+
+# Terraform local cache, state, plans, and local inputs
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+crash.log
+crash.*.log
+
+# Local credentials and editor files
+.env
+.env.*
+.idea/
+.vscode/
+.DS_Store
