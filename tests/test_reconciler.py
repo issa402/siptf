@@ -141,27 +141,15 @@ class FeedTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
-    def test_calculates_additions_and_removals(self):
+    def test_calculates_additions_and_retained_entries(self):
         plan = reconciler.build_plan(
             current={"10.0.0.0/24", "10.0.1.0/24"},
             desired={"10.0.1.0/24", "10.0.2.0/24"},
             max_entries=10,
-            max_removal_percent=50,
         )
 
         self.assertEqual(plan.additions, {"10.0.2.0/24"})
-        self.assertEqual(plan.removals, {"10.0.0.0/24"})
-        self.assertFalse(plan.removal_blocked)
-
-    def test_blocks_removal_above_threshold(self):
-        plan = reconciler.build_plan(
-            current={"10.0.0.0/24", "10.0.1.0/24"},
-            desired={"10.0.2.0/24"},
-            max_entries=10,
-            max_removal_percent=10,
-        )
-
-        self.assertTrue(plan.removal_blocked)
+        self.assertEqual(plan.retained, {"10.0.0.0/24"})
 
     def test_rejects_add_before_remove_capacity_overflow(self):
         with self.assertRaisesRegex(ValueError, "capacity"):
@@ -169,7 +157,6 @@ class PlanTests(unittest.TestCase):
                 current={"10.0.0.0/24", "10.0.1.0/24"},
                 desired={"10.0.1.0/24", "10.0.2.0/24"},
                 max_entries=2,
-                max_removal_percent=50,
             )
 
     def test_batches_deterministically(self):
@@ -195,13 +182,13 @@ class ReconciliationTests(unittest.TestCase):
             prefix_list_id="pl-0123456789abcdef0",
             desired={"10.0.1.0/24"},
             dry_run=True,
-            max_removal_percent=100,
         )
 
         self.assertEqual(ec2.modify_calls, [])
-        self.assertEqual(result.remaining_drift, 2)
+        self.assertEqual(result.remaining_drift, 1)
+        self.assertEqual(result.retained_count, 1)
 
-    def test_adds_before_removing_and_verifies_versions(self):
+    def test_adds_missing_entry_and_never_removes_existing_entry(self):
         ec2 = FakeEC2(entries={"10.0.0.0/24"})
 
         result = reconciler.reconcile(
@@ -211,16 +198,17 @@ class ReconciliationTests(unittest.TestCase):
             prefix_list_id="pl-0123456789abcdef0",
             desired={"10.0.1.0/24"},
             dry_run=False,
-            max_removal_percent=100,
         )
 
+        self.assertEqual(len(ec2.modify_calls), 1)
         self.assertIn("AddEntries", ec2.modify_calls[0])
-        self.assertIn("RemoveEntries", ec2.modify_calls[1])
-        self.assertEqual(ec2.entries, {"10.0.1.0/24"})
+        self.assertNotIn("RemoveEntries", ec2.modify_calls[0])
+        self.assertEqual(ec2.entries, {"10.0.0.0/24", "10.0.1.0/24"})
         self.assertEqual(result.remaining_drift, 0)
-        self.assertEqual(ec2.target_versions, [1, 2, 3])
+        self.assertEqual(result.retained_count, 1)
+        self.assertEqual(ec2.target_versions, [1, 2])
 
-    def test_removal_hold_still_allows_additions(self):
+    def test_retained_entry_is_reported_as_metric_not_removed(self):
         ec2 = FakeEC2(entries={"10.0.0.0/24", "10.0.1.0/24"})
 
         result = reconciler.reconcile(
@@ -230,13 +218,18 @@ class ReconciliationTests(unittest.TestCase):
             prefix_list_id="pl-0123456789abcdef0",
             desired={"10.0.2.0/24"},
             dry_run=False,
-            max_removal_percent=10,
         )
 
         self.assertEqual(len(ec2.modify_calls), 1)
         self.assertIn("AddEntries", ec2.modify_calls[0])
-        self.assertEqual(result.remaining_drift, 2)
-        self.assertTrue(result.removal_blocked)
+        self.assertTrue(all("RemoveEntries" not in call for call in ec2.modify_calls))
+        self.assertEqual(result.remaining_drift, 0)
+        self.assertEqual(result.retained_count, 2)
+        metric_values = {
+            item["MetricName"]: item["Value"]
+            for item in self.cloudwatch.calls[-1]["MetricData"]
+        }
+        self.assertEqual(metric_values["RetainedNotInFeed"], 2)
 
     def test_reconciles_more_than_one_ec2_api_batch(self):
         desired = {f"10.0.{number}.0/24" for number in range(105)}
@@ -249,7 +242,6 @@ class ReconciliationTests(unittest.TestCase):
             prefix_list_id="pl-0123456789abcdef0",
             desired=desired,
             dry_run=False,
-            max_removal_percent=10,
         )
 
         self.assertEqual([len(call["AddEntries"]) for call in ec2.modify_calls], [100, 5])
@@ -274,7 +266,6 @@ class ReconciliationTests(unittest.TestCase):
                 prefix_list_id="pl-0123456789abcdef0",
                 desired={"10.0.0.0/24"},
                 dry_run=False,
-                max_removal_percent=10,
             )
 
     def test_rejects_unexpected_event(self):
@@ -305,7 +296,6 @@ class ReconciliationTests(unittest.TestCase):
                 "arn:aws:sns:us-east-1:806199016981:AmazonIpSpaceChanged"
             ),
             "DRY_RUN": "true",
-            "MAX_REMOVAL_PERCENT": "10",
         }
 
         with patch.dict(os.environ, env, clear=True):
@@ -329,7 +319,6 @@ class ReconciliationTests(unittest.TestCase):
             "PREFIX_LIST_ID": "pl-0123456789abcdef0",
             "IP_TOPIC_ARN": "arn:aws:sns:us-east-1:806199016981:OtherTopic",
             "DRY_RUN": "true",
-            "MAX_REMOVAL_PERCENT": "10",
         }
 
         with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(
@@ -349,7 +338,6 @@ class ReconciliationTests(unittest.TestCase):
             "PREFIX_LIST_ID": "pl-0123456789abcdef0",
             "IP_TOPIC_ARN": topic,
             "DRY_RUN": "true",
-            "MAX_REMOVAL_PERCENT": "10",
         }
         event = {
             "Records": [
