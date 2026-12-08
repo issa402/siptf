@@ -188,6 +188,34 @@ class FeedTests(unittest.TestCase):
             current,
         )
 
+    def test_dry_run_reads_but_does_not_write_publication_watermark(self):
+        publication = reconciler.parse_publication(feed(record("3.2.1.0/24")))
+        table = FakeTable()
+
+        reconciler.accept_publication(
+            table,
+            "pl-0123456789abcdef0",
+            publication,
+            write=False,
+        )
+
+        self.assertEqual(table.put_calls, [])
+
+    def test_write_mode_conditionally_persists_publication_watermark(self):
+        publication = reconciler.parse_publication(feed(record("3.2.1.0/24")))
+        table = FakeTable()
+
+        reconciler.accept_publication(
+            table,
+            "pl-0123456789abcdef0",
+            publication,
+            write=True,
+        )
+
+        self.assertEqual(table.item["token"], publication.token)
+        self.assertEqual(table.item["sha256"], publication.sha256)
+        self.assertIn("ConditionExpression", table.put_calls[0])
+
 
 class PlanTests(unittest.TestCase):
     def test_calculates_additions_and_removals(self):
@@ -267,6 +295,7 @@ class ReconciliationTests(unittest.TestCase):
             automatic_removal_enabled=True,
             max_removal_percent=100,
             max_removals_per_run=10,
+            managed_cidrs={"10.0.0.0/24"},
         )
 
         self.assertEqual(len(ec2.modify_calls), 2)
@@ -317,6 +346,7 @@ class ReconciliationTests(unittest.TestCase):
             automatic_removal_enabled=True,
             max_removal_percent=10,
             max_removals_per_run=10,
+            managed_cidrs={"10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"},
         )
 
         self.assertEqual(ec2.modify_calls, [])
@@ -337,11 +367,52 @@ class ReconciliationTests(unittest.TestCase):
             automatic_removal_enabled=True,
             max_removal_percent=100,
             max_removals_per_run=200,
+            managed_cidrs=current,
         )
 
         self.assertEqual([len(call["RemoveEntries"]) for call in ec2.modify_calls], [100, 5])
         self.assertEqual(result.remaining_drift, 0)
         self.assertEqual(ec2.entries, {"192.0.2.0/24"})
+
+    def test_same_publication_retry_cannot_weaken_removal_percentage_gate(self):
+        desired = {f"10.0.{number}.0/24" for number in range(91)}
+        stale = {f"192.0.2.{number}/32" for number in range(9)}
+        ec2 = FakeEC2(entries=desired | stale, max_entries=120)
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired=desired,
+            dry_run=False,
+            automatic_removal_enabled=True,
+            max_removal_percent=9,
+            max_removals_per_run=20,
+            managed_cidrs=stale,
+        )
+
+        self.assertTrue(result.removal_blocked)
+        self.assertEqual(ec2.modify_calls, [])
+
+    def test_matching_description_does_not_authorize_untracked_removal(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24", "10.0.1.0/24"})
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired={"10.0.1.0/24"},
+            dry_run=False,
+            automatic_removal_enabled=True,
+            max_removal_percent=100,
+            max_removals_per_run=10,
+            managed_cidrs=set(),
+        )
+
+        self.assertTrue(result.removal_blocked)
+        self.assertEqual(ec2.modify_calls, [])
 
     def test_reconciles_more_than_one_ec2_api_batch(self):
         desired = {f"10.0.{number}.0/24" for number in range(105)}
