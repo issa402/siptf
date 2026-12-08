@@ -113,6 +113,11 @@ class FakeCloudWatch:
         self.calls.append(request)
 
 
+class FailingCloudWatch(FakeCloudWatch):
+    def put_metric_data(self, **request):
+        raise RuntimeError("CloudWatch unavailable")
+
+
 class FakeTable:
     def __init__(self, item=None):
         self.item = item
@@ -354,15 +359,17 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue(result.removal_blocked)
 
     def test_batches_and_verifies_more_than_one_removal_api_batch(self):
-        current = {f"10.0.{number}.0/24" for number in range(105)} | {"192.0.2.0/24"}
-        ec2 = FakeEC2(entries=current, max_entries=120)
+        stale = {f"10.0.{number}.0/24" for number in range(105)}
+        desired = {f"10.1.{number}.0/24" for number in range(106)}
+        current = stale | desired
+        ec2 = FakeEC2(entries=current, max_entries=220)
 
         result = reconciler.reconcile(
             ec2=ec2,
             cloudwatch=self.cloudwatch,
             context=self.context,
             prefix_list_id="pl-0123456789abcdef0",
-            desired={"192.0.2.0/24"},
+            desired=desired,
             dry_run=False,
             automatic_removal_enabled=True,
             max_removal_percent=100,
@@ -372,7 +379,7 @@ class ReconciliationTests(unittest.TestCase):
 
         self.assertEqual([len(call["RemoveEntries"]) for call in ec2.modify_calls], [100, 5])
         self.assertEqual(result.remaining_drift, 0)
-        self.assertEqual(ec2.entries, {"192.0.2.0/24"})
+        self.assertEqual(ec2.entries, desired)
 
     def test_same_publication_retry_cannot_weaken_removal_percentage_gate(self):
         desired = {f"10.0.{number}.0/24" for number in range(91)}
@@ -412,6 +419,25 @@ class ReconciliationTests(unittest.TestCase):
         )
 
         self.assertTrue(result.removal_blocked)
+        self.assertEqual(ec2.modify_calls, [])
+
+    def test_removal_does_not_start_when_audit_metric_cannot_publish(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24", "10.0.1.0/24"})
+
+        with self.assertRaisesRegex(RuntimeError, "CloudWatch"):
+            reconciler.reconcile(
+                ec2=ec2,
+                cloudwatch=FailingCloudWatch(),
+                context=self.context,
+                prefix_list_id="pl-0123456789abcdef0",
+                desired={"10.0.1.0/24"},
+                dry_run=False,
+                automatic_removal_enabled=True,
+                max_removal_percent=100,
+                max_removals_per_run=10,
+                managed_cidrs={"10.0.0.0/24"},
+            )
+
         self.assertEqual(ec2.modify_calls, [])
 
     def test_reconciles_more_than_one_ec2_api_batch(self):
