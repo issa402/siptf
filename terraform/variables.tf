@@ -13,7 +13,10 @@ variable "region" {
   description = "AWS Region containing the SFTP security groups."
 
   validation {
-    condition     = can(regex("^[a-z]{2}-[a-z]+-[0-9]$", var.region))
+    condition = (
+      can(regex("^[a-z]{2}-[a-z]+-[0-9]$", var.region)) &&
+      !startswith(var.region, "cn-")
+    )
     error_message = "region must be a commercial AWS Region name."
   }
 }
@@ -43,17 +46,6 @@ variable "dry_run" {
   type        = bool
   description = "When true, Lambda reports drift but receives no EC2 write permission."
   default     = true
-}
-
-variable "max_removal_percent" {
-  type        = number
-  description = "Largest percentage of current entries one run may remove. Larger removals remain as drift for review."
-  default     = 10
-
-  validation {
-    condition     = var.max_removal_percent >= 0 && var.max_removal_percent <= 100 && floor(var.max_removal_percent) == var.max_removal_percent
-    error_message = "max_removal_percent must be a whole percentage from 0 through 100."
-  }
 }
 
 variable "security_group_ids" {
@@ -90,7 +82,7 @@ variable "alarm_topic_arn" {
 
 variable "capacity_alarm_percent" {
   type        = number
-  description = "Alarm when add-before-remove capacity reaches this percentage."
+  description = "Alarm when required append-only prefix-list capacity reaches this percentage."
   default     = 85
 
   validation {
@@ -102,7 +94,7 @@ variable "capacity_alarm_percent" {
 variable "enable_triggers" {
   type        = bool
   description = "Enable the AWS IP-change subscription and daily fallback check."
-  default     = true
+  default     = false
 }
 
 variable "regional_sns_principal" {

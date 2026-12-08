@@ -8,15 +8,16 @@ name = "sftp-global-accelerator-ipv4"
 # The full maximum counts against every security group that references the list.
 max_entries = 200
 
-# Start read-only and unattached.
+# Start read-only, unattached, and without automatic invocations.
 dry_run                            = true
 security_group_ids                 = []
 security_group_attachment_approved = false
+enable_triggers                    = false
 
 # Optional existing responder topic in the same account and Region.
 alarm_topic_arn = null
 
 tags = {
-  Environment = "production"
+  Environment = "qa"
   Service     = "shared-file-services"
 }

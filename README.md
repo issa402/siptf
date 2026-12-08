@@ -1,92 +1,197 @@
 # SFTP Global Accelerator IPv4 allowlist
 
-This repository creates and maintains one **IPv4-only** EC2 customer-managed
-prefix list for SFTP traffic that arrives through AWS Global Accelerator. The
-prefix list can replace many direct IPv4 CIDR rules with one inbound TCP/22
-security-group reference.
+This repository defines a small, IPv4-only AWS control that keeps an EC2
+customer-managed prefix list populated with the IPv4 CIDRs published for
+`GLOBALACCELERATOR`. One inbound TCP/22 security-group rule can then reference
+that list instead of maintaining many direct CIDR rules by hand.
 
-The repository contains source code and Terraform. GitHub does not run the
-service. An operator runs `terraform apply` with credentials for the Shared
-File Services AWS account. Terraform then creates the AWS resources and uploads
-the Lambda ZIP to that account. Configure Terraform state through the team's
-existing approved backend; this small module intentionally does not create or
-assume a state bucket.
+The safety policy is deliberately **append-only**: the Lambda may add a missing
+published CIDR, but it never deletes an existing prefix-list entry. A CIDR that
+is no longer in the AWS publication is reported as `RetainedNotInFeed` for human
+review. Emergency revocation remains a separate, explicitly reviewed operation.
 
-The legacy CIDRs are not committed here. Confirm they are dotted IPv4 CIDRs
-(`x.x.x.x/prefix`) and compare their coverage before removing any existing rule.
+The repository stores Terraform and Python source. GitHub does not run the
+service. An operator or approved internal pipeline runs Terraform with
+credentials for the Shared File Services AWS account; Terraform creates the
+resources and uploads the Lambda package into that account. Remote Terraform
+state must use the team's existing approved backend.
+
+## Manager briefing
+
+### What problem are we solving?
+
+The SFTP security group currently contains many individual IPv4 allowlist
+rules. AWS can change the IPv4 ranges used by Global Accelerator, so a manually
+maintained list can become stale. This solution creates one reusable IPv4
+prefix list and a Lambda that compares it with AWS's current publication.
+
+The expected result is:
+
+- one controlled TCP/22 prefix-list reference on the approved SFTP security
+  group;
+- automatic addition of newly published Global Accelerator IPv4 CIDRs;
+- no automatic deletion of access during the QA rollout;
+- logs, metrics, and four actionable alarms for operations; and
+- Terraform ownership of the infrastructure and IAM permissions.
+
+This is not an SFTP server, a firewall appliance, or a replacement for Global
+Accelerator. It only maintains the IPv4 source set used by an existing security
+group rule.
+
+### Current QA position
+
+The last captured QA evidence showed the following. Treat this as the last
+known state, not a fresh live inventory: the available AWS session credentials
+expired before the current state could be queried again.
+
+| Item | Last known QA evidence | Meaning |
+|---|---:|---|
+| Address family | IPv4 only | The supplied direct rules were IPv4 CIDRs; IPv6 is out of scope. |
+| Published Global Accelerator CIDRs | 134 | The desired feed set captured during QA. This number can change. |
+| Prefix-list maximum | 200 | Reserved capacity and SG quota weight, not the current populated count. |
+| Existing direct inbound rules | about 38 | These remain in place during safe overlap. |
+| Prefix-list attachment | Not completed | The manual attempt was rejected by the SG rule quota; no rule was replaced. |
+| Terraform SG attachment | Disabled | `security_group_ids = []` and approval remains false in the safe QA configuration. |
+| Automatic triggers | Disabled in the staged QA configuration | No unattended SNS/daily update should be assumed until a new plan/apply proves it. |
+| Lambda write mode | Conflicting saved evidence | A later local variable file requested write mode, but captured deployed output still showed dry-run. Verify live state before proceeding. |
+
+No AWS change is made merely by editing or pushing this repository. A reviewed
+`terraform plan` and an authorized `terraform apply` are still required.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    GitHub["GitHub repository<br/>Terraform + Python source"]
-    Operator["Operator or approved<br/>internal Terraform runner"]
-    SNS["AWS AmazonIpSpaceChanged<br/>SNS topic in us-east-1"]
-    Daily["EventBridge rule<br/>daily 05:15 UTC"]
-    Lambda["IPv4 reconciler Lambda<br/>reserved concurrency: 1"]
-    Feed["AWS ip-ranges.json<br/>fixed HTTPS URL"]
-    Prefix["EC2 customer-managed<br/>IPv4 prefix list"]
-    SG["Existing SFTP security group<br/>inbound TCP/22"]
-    CW["CloudWatch<br/>logs, metrics, alarms"]
-    Alerts["Existing operations<br/>SNS alarm topic"]
+    Repo["GitHub repository<br/>Terraform + Python"]
+    Runner["Operator / approved<br/>internal Terraform runner"]
+    AWSNotice["AWS-owned AmazonIpSpaceChanged<br/>SNS topic in us-east-1"]
 
-    GitHub --> Operator
-    Operator -->|terraform apply| Lambda
-    Operator -->|terraform apply| Prefix
-    Operator -->|terraform apply| SG
-    SNS -->|prompt wake-up| Lambda
-    Daily -->|daily fallback| Lambda
-    Lambda -->|HTTPS download| Feed
-    Lambda <-->|read / versioned update| Prefix
+    subgraph AWS["Shared File Services AWS account"]
+        Daily["EventBridge daily fallback<br/>05:15 UTC"]
+        Lambda["IPv4 reconciler Lambda<br/>concurrency = 1"]
+        Prefix["EC2 customer-managed<br/>IPv4 prefix list"]
+        SG["Existing SFTP security group<br/>inbound TCP/22 reference"]
+        Logs["CloudWatch logs,<br/>metrics, and alarms"]
+        AlertTopic["Existing responder<br/>SNS topic"]
+    end
+
+    Feed["AWS ip-ranges.json<br/>authoritative HTTPS feed"]
+
+    Repo --> Runner
+    Runner -->|terraform plan / apply| AWS
+    AWSNotice -->|change wake-up| Lambda
+    Daily -->|missed-event fallback| Lambda
+    Lambda -->|download and validate| Feed
+    Lambda -->|read; add missing CIDRs only| Prefix
     Prefix -->|one source reference| SG
-    Lambda --> CW
-    CW -. optional notifications .-> Alerts
+    Lambda --> Logs
+    Logs -->|alarm notification| AlertTopic
 ```
 
-## Reconciliation workflow
+The runtime data path is inside AWS except for the Lambda HTTPS download of
+AWS's public `ip-ranges.json`. GitHub is only source control. Terraform is the
+deployment mechanism, not a continuously running AWS service.
+
+## Runtime workflow
 
 ```mermaid
 flowchart TD
-    Trigger["SNS change notice or daily event"] --> Validate["Validate the trigger and environment"]
-    Validate --> Download["Download current AWS IP publication"]
-    Download --> Filter["Validate publication and select<br/>GLOBALACCELERATOR IPv4 CIDRs"]
-    Filter --> Read["Read one stable prefix-list version"]
-    Read --> Plan["Calculate additions and removals"]
-    Plan --> Capacity{"Can additions fit<br/>before removals?"}
-    Capacity -->|No| Fail["Fail safely; Lambda error alarm"]
+    Trigger["SNS change notice or daily fallback"] --> Validate["Validate event and environment"]
+    Validate --> Download["Download fixed AWS HTTPS feed"]
+    Download --> Parse["Validate JSON; select only<br/>GLOBALACCELERATOR IPv4 CIDRs"]
+    Parse --> Snapshot["Read one stable prefix-list version"]
+    Snapshot --> Compare["Compare desired and current sets"]
+    Compare --> Capacity{"Does current union desired<br/>fit max_entries?"}
+    Capacity -->|No| Fail["Stop safely; Lambda error alarm"]
     Capacity -->|Yes| Dry{"Dry run?"}
-    Dry -->|Yes| Report["Log plan and publish drift metrics"]
-    Dry -->|No| Add["Add CIDRs in batches; verify each version"]
-    Add --> Removal{"Removal percentage<br/>within limit?"}
-    Removal -->|No| Hold["Keep old CIDRs; publish drift and hold alarm"]
-    Removal -->|Yes| Remove["Remove stale CIDRs; verify each version"]
-    Hold --> Report
-    Remove --> Report
+    Dry -->|Yes| Report["Log plan and publish metrics"]
+    Dry -->|No| Add["Add missing CIDRs in batches<br/>and verify every new version"]
+    Add --> Retain["Keep all existing CIDRs;<br/>report non-feed entries"]
+    Retain --> Report
+    Report --> End["No automatic deletion"]
 ```
 
-New CIDRs are always added and verified before stale CIDRs are removed. Every
-EC2 modification includes the current prefix-list version, so a competing
-writer causes a failure instead of a silent overwrite. A large removal remains
-visible as drift and requires review. The prefix list itself is the system
-state, so no DynamoDB table is needed.
+SNS is a prompt to check, not a trusted source of CIDRs. Lambda always downloads
+the latest fixed HTTPS publication. The daily check covers a missed/delayed SNS
+event and supplies the compliance heartbeat.
 
-SNS is a wake-up signal only. AWS documents that IP-range notifications can
-arrive out of order, so Lambda ignores notification payload values and always
-downloads the current publication from the fixed HTTPS URL. The daily event is
-a fallback for missed or delayed notifications.
+## Why the security-group attachment failed
 
-## AWS services
+`max_entries = 200` does **not** mean “the prefix list plus existing SG rules may
+contain 200 items.” It defines the prefix list's capacity. AWS charges a security
+group the full customer-managed prefix-list maximum whenever the SG references
+that list, even if the list currently contains only 134 entries.
 
-| Service | What it does here |
-|---|---|
-| EC2 managed prefix list | Stores the current Global Accelerator IPv4 CIDRs as one reusable security-group source. |
-| Lambda | Downloads, validates, compares, safely updates, and verifies the prefix list. |
-| Amazon SNS | AWS's `AmazonIpSpaceChanged` topic promptly invokes Lambda after an IP publication changes. |
-| EventBridge | Runs the same reconciliation once daily at 05:15 UTC as a fallback and compliance heartbeat. |
-| IAM | Gives Lambda read access and, outside dry-run mode, write access to exactly one prefix list. |
-| CloudWatch Logs | Stores structured plans and verified prefix-list updates for investigation. |
-| CloudWatch metrics and alarms | Detect drift, blocked removals, capacity pressure, missing daily checks, and Lambda errors. Write mode requires a responder topic. |
-| Terraform archive provider | Builds the Lambda ZIP locally during `terraform apply`; it is not an AWS service. |
+```text
+Prefix-list reference charged to the SG      200
+Existing direct inbound rules               + 38 (approximately)
+                                             ----
+Temporary migration requirement             ~238 inbound rule units
+```
+
+That is why the attachment can fail even though 134 + 38 is less than 200: AWS
+uses **200 + 38**, not **134 + 38**. The usual default quota for inbound or
+outbound rules per security group is 60. It is adjustable, but AWS also limits
+the product of rules per security group and security groups per network
+interface to 1,000.
+
+Official references:
+
+- [Customer-managed prefix-list quota weight](https://docs.aws.amazon.com/vpc/latest/userguide/work-with-cust-managed-prefix-lists.html)
+- [Amazon VPC quotas](https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html)
+- [Managed prefix-list concepts](https://docs.aws.amazon.com/vpc/latest/userguide/managed-prefix-lists.html)
+
+### Recommended fix
+
+Keep `max_entries = 200` for useful append-only headroom and request/confirm an
+inbound-rules-per-security-group quota of **at least 250** in the QA Region.
+Then preserve the direct rules, attach the populated prefix list, test SFTP and
+VPC Flow Logs, and remove redundant direct rules only in a separate approved
+change. The actual requirement must be recalculated from a fresh live rule
+count before submitting or approving the quota request.
+
+Why not simply shrink the list? A value near 160 might make the temporary total
+about 198, but leaves only about 26 slots over the captured 134 ranges. Because
+the safety policy retains old entries, that headroom can erode over time. A
+smaller value is possible only if the team accepts tighter monitoring and more
+frequent capacity changes. Splitting across several lists/security groups is a
+more complex fallback, not the preferred design.
+
+## AWS services and responsibility
+
+| Component | Responsibility | What it does not do |
+|---|---|---|
+| EC2 customer-managed prefix list | Stores the reusable IPv4 source CIDRs. | It does not fetch the AWS feed or grant access until an SG references it. |
+| Lambda | Validates the feed, finds missing CIDRs, adds/verifies them, and reports retained entries. | It cannot automatically remove an entry in this implementation. |
+| AWS `AmazonIpSpaceChanged` SNS topic | Wakes Lambda soon after AWS republishes IP ranges. | Its payload is not used as the authoritative CIDR list. |
+| EventBridge rule | Runs the same check daily at 05:15 UTC. | It does not edit the prefix list itself. |
+| IAM | Limits Lambda to reading and, in write mode, modifying this one prefix list. | Dry-run mode omits the EC2 modify permission. |
+| CloudWatch Logs | Stores structured reconciliation plans and verified updates. | Logs do not page responders by themselves. |
+| CloudWatch custom metrics | Records missing CIDRs, retained CIDRs, capacity, and heartbeat. | A metric becomes a page only when an alarm is attached. |
+| CloudWatch alarms | Notify operations about four actionable failure conditions. | `RetainedNotInFeed` intentionally has no paging alarm. |
+| Responder SNS topic | Delivers alarm/recovery notifications to approved subscribers. | It is separate from AWS's IP-change topic. |
+| Terraform archive provider | Creates the Lambda ZIP locally during planning/apply. | It is not an AWS runtime service. |
+
+## Why there are four alarms
+
+Four alarms cover four different failure modes. Combining them would make the
+notification less useful; adding an alarm for every metric would create noise.
+
+| Alarm | It fires when | Why it matters | First response |
+|---|---|---|---|
+| `*-lambda-errors` | Lambda returns an error. | Feed validation, permissions, EC2 state, networking, or capacity may have stopped the run. | Inspect the Lambda log for the failing invocation. |
+| `*-drift` | A required published CIDR is still missing after a run. | A valid Global Accelerator source may not be allowed yet. | Compare `additions` in the log and verify dry-run/IAM/capacity. |
+| `*-capacity` | Append-only union size reaches the configured percentage (default 85%). | A future CIDR cannot be added once the list is full. | Review retained entries and raise capacity only after checking SG quotas. |
+| `*-heartbeat` | No completed daily check is observed within the evaluation window. | The schedule, invocation permission, or function may have silently stopped. | Check EventBridge, Lambda invocations, and trigger state. |
+
+`RetainedNotInFeed` is still published and logged, but it is informational. In
+an append-only design, retained CIDRs are expected until a human reviews them;
+paging on every retained entry would create a permanently noisy alarm. The old
+`RemovalBlocked` alarm was removed because automatic removal no longer exists.
+
+In QA, alarm actions may be empty or triggers disabled. The alarm resources can
+still exist so their logic is reviewable, but responders are not notified until
+an approved SNS alarm topic and enabled triggers are applied.
 
 ## Repository map
 
@@ -102,72 +207,126 @@ a fallback for missed or delayed notifications.
 │   ├── main.tf
 │   ├── outputs.tf
 │   ├── terraform.tfvars.example
-│   └── .terraform.lock.hcl       # generated by terraform init
+│   └── .terraform.lock.hcl
 └── tests/
     └── test_reconciler.py
 ```
 
-| File | Responsibility |
+This is intentionally compact. IAM, triggers, monitoring, and runtime resources
+are in one `main.tf` because the module is small; splitting them would not change
+the deployed architecture.
+
+| File | What it contains |
 |---|---|
-| `lambda/reconciler.py` | Complete IPv4 feed-validation and prefix-list reconciliation runtime. |
-| `terraform/versions.tf` | Terraform/provider constraints and account-locked AWS providers. |
-| `terraform/variables.tf` | Inputs and validation; IPv4 is intentionally not configurable. |
-| `terraform/main.tf` | Prefix list, Lambda package, IAM, triggers, TCP/22 rules, logs, metrics, and alarms. |
-| `terraform/outputs.tf` | IDs and status operators need during rollout and investigation. |
-| `terraform/terraform.tfvars.example` | Safe starting configuration: dry-run and no security-group attachment. |
-| `tests/test_reconciler.py` | Offline unit and mocked-service tests; no AWS credentials or changes. |
-| `.gitignore` | Excludes credentials, local state, plans, caches, and local variable files. |
+| `lambda/reconciler.py` | Complete feed validation and append-only reconciliation runtime. |
+| `terraform/versions.tf` | Terraform/provider versions and account-locked AWS providers. |
+| `terraform/variables.tf` | Validated inputs; the address family is intentionally fixed to IPv4. |
+| `terraform/main.tf` | Prefix list, Lambda package, IAM, triggers, optional SG rule, logs, metrics, and alarms. |
+| `terraform/outputs.tf` | Prefix-list ID, Lambda name, SG rule IDs, and deployed dry-run flag. |
+| `terraform/terraform.tfvars.example` | Safe unattached, read-only starting configuration. |
+| `tests/test_reconciler.py` | Offline feed, event, planning, update, and metric tests using fakes. |
+| `.gitignore` | Excludes credentials, local state, plans, caches, ZIPs, and local variable files. |
 
 ## Python function reference
 
-| Function/type | What it does |
+| Function/type | Responsibility |
 |---|---|
-| `Plan` | Immutable additions, removals, removal-hold, and capacity calculation. |
-| `Result` | Immutable final drift and entry counts returned by a run. |
-| `audit` | Writes a sorted JSON event to the Lambda log. |
-| `download_feed` | Downloads only the fixed AWS HTTPS URL, rejects redirects, times out, and caps the response at 16 MiB. |
-| `parse_global_accelerator_ipv4` | Validates JSON and `syncToken`, selects only `GLOBALACCELERATOR` IPv4 records, rejects malformed, noncanonical, default-route, or empty results. |
-| `batches` | Sorts CIDRs and yields at most 100 entries per EC2 request. |
-| `build_plan` | Calculates set differences, add-before-remove capacity, and the removal safety decision without mutating inputs. |
-| `_snapshot` | Waits for a stable EC2 list version and reads every entry at that exact version. |
-| `_modify_and_verify` | Sends a current-version EC2 update, waits for the next version, and verifies the complete resulting set. |
-| `_publish_metrics` | Publishes drift, removal-hold, and capacity metrics, plus a heartbeat only for the daily trigger. |
-| `reconcile` | Coordinates planning, dry-run behavior, addition batches, safe removals, verification, and final metrics. |
-| `validate_event` | Accepts only the daily event or SNS records from the configured AWS topic. |
-| `_configuration` | Validates every environment variable before AWS work begins. |
-| `run` | Connects event validation, current-feed download, parsing, and reconciliation; tests inject fake dependencies here. |
-| `handler` | Lambda entry point that creates bounded-retry boto3 clients and calls `run`. |
+| `Plan` | Immutable missing additions, retained non-feed CIDRs, and required capacity percentage. |
+| `Result` | Immutable remaining drift, retained count, desired count, and current count. |
+| `audit` | Writes one sorted JSON event to CloudWatch Logs. |
+| `download_feed` | Uses only the fixed AWS HTTPS URL, rejects redirects, times out, and limits the response to 16 MiB. |
+| `parse_global_accelerator_ipv4` | Validates JSON/token/schema and returns canonical non-default `GLOBALACCELERATOR` IPv4 networks. |
+| `batches` | Sorts additions and yields no more than 100 CIDRs per EC2 request. |
+| `build_plan` | Calculates missing/retained CIDRs and fails before a write if the append-only union exceeds capacity. |
+| `_snapshot` | Waits for a stable EC2 version and reads all entries at that exact version. |
+| `_modify_and_verify` | Adds one current-version-guarded batch and verifies the entire next version; it has no removal path. |
+| `_publish_metrics` | Sends drift, retained, capacity, and optional daily-heartbeat metrics. |
+| `reconcile` | Reads, plans, optionally adds, verifies, and reports without deleting entries. |
+| `validate_event` | Accepts only the exact daily event or SNS records from the configured AWS topic. |
+| `_configuration` | Validates prefix-list ID, topic ARN, and strict `true`/`false` dry-run value. |
+| `run` | Joins trigger validation, feed download/parsing, and reconciliation; tests inject fakes. |
+| `handler` | Creates bounded-retry boto3 clients and returns the reconciliation result. |
+
+## Terraform controls
+
+| Input | QA guidance |
+|---|---|
+| `account_id` | Shared File Services account; the provider refuses another account. Keep the real value in uncommitted variables/backend configuration. |
+| `region` | Region containing the SFTP SG and prefix list. The rule quota is regional. |
+| `max_entries` | Prefix-list capacity **and full SG quota weight**. Keep 200 only with adequate SG quota. |
+| `dry_run` | Start `true`; Lambda then has no EC2 modify permission. |
+| `security_group_ids` | Keep empty until the list is populated, quota is approved, and source-IP behavior is proven. |
+| `security_group_attachment_approved` | Explicit second gate for Terraform to create the TCP/22 reference. |
+| `alarm_topic_arn` | Existing regional responder topic; Terraform requires its ARN before write mode, while confirmed subscriptions and delivery are an operational test. |
+| `enable_triggers` | Keep false during controlled QA; enable only after manual verification. |
+| `regional_sns_principal` | Set true for an opt-in deployment Region when AWS cross-Region SNS delivery requires the regional service principal; verify this before enabling triggers. |
+| `capacity_alarm_percent` | Warns before append-only growth exhausts the list. |
+
+The prefix-list `entry` block is ignored by Terraform after creation because
+Lambda owns the entries. Terraform continues to own the list identity,
+capacity, IAM, triggers, alarm definitions, and optional SG rule.
 
 ## Security and failure behavior
 
-- IPv6 is excluded by design; the prefix list is permanently `IPv4`.
-- `allowed_account_ids` stops an apply using credentials for the wrong account.
-- Dry-run mode omits `ec2:ModifyManagedPrefixList` from the Lambda role.
-- Lambda can modify only the Terraform-created prefix list.
-- The fixed HTTPS feed URL, no-redirect policy, size limit, schema validation,
-  canonical CIDR validation, and nonempty result check constrain external data.
-- Reserved concurrency one and EC2 current-version updates prevent concurrent
-  Lambda invocations from overwriting one another.
-- Add-before-remove prevents a normal update from creating an access gap.
-- Capacity exhaustion and unexpected EC2 state fail without removing entries.
-- A removal over `max_removal_percent` is retained and alarmed for review.
-- Write mode requires an existing alarm topic with confirmed responders.
-- Security-group rules require an explicit approval flag and cannot be created
-  while Lambda is in dry-run mode.
-- No AWS credentials, account-specific IDs, legacy CIDRs, Terraform state, or
-  backend secrets belong in this public repository.
+- IPv6 is excluded by design.
+- AWS credentials, real account-specific variable files, Terraform state, and
+  sensitive legacy exports are not committed.
+- `allowed_account_ids` prevents applying to the wrong AWS account.
+- Dry-run mode removes `ec2:ModifyManagedPrefixList` from the Lambda role.
+- Write mode can modify exactly one Terraform-created prefix list.
+- The fixed URL, redirect rejection, response limit, schema/token/CIDR checks,
+  and non-empty result check validate the external feed.
+- Lambda reserved concurrency of one and EC2 current-version updates prevent
+  concurrent writers from silently overwriting each other.
+- Capacity is checked before any write. Exhaustion fails without deletion.
+- There is no `RemoveEntries` request path in the runtime.
+- The SG rule needs both a non-empty approved SG set and the explicit approval
+  flag, and cannot be created in dry-run mode.
+- Write mode requires a configured existing alarm-topic ARN. Terraform cannot
+  prove that subscriptions are confirmed, so alarm delivery must be tested.
+- The existing direct rules remain the rollback path during migration.
 
-## Prefix-list quota warning
+Append-only retention is an explicit availability-over-revocation decision: a
+withdrawn or mistakenly added CIDR remains authorized until reviewed manually.
+Production promotion therefore requires documented risk acceptance and a
+recurring review of `RetainedNotInFeed` and the exact retained CIDRs. If the
+security policy requires immediate revocation, add a controlled exception
+registry and an alarm for newly unreviewed retained entries before production;
+do not silently switch the Lambda back to automatic deletion.
 
-A security-group rule referencing a customer-managed prefix list counts as the
-list's **maximum capacity**, not its current entry count. For example, a
-`max_entries` value of 200 consumes 200 inbound-rule quota units on every
-referencing security group. Keeping 49 legacy rules during migration would
-temporarily require 249 units plus any other rules.
+## QA-to-production rollout
 
-Confirm the current feed count, add-before-remove headroom, security-group quota,
-and migration overlap before adding a security-group ID. Do not assume the
-example value is approved production sizing.
+1. Restore valid AWS read-only credentials and record the live account, Region,
+   prefix-list version/count/max, Lambda environment, triggers, alarms, SG rule
+   count, SG quota, and security groups attached to the ENI.
+2. Run local tests, formatting, validation, and secret scanning. Review the full
+   Terraform plan; do not apply from an unreviewed local variable file.
+3. Keep `security_group_ids = []`, approval false, and triggers disabled. Apply
+   the Lambda/prefix-list changes in dry-run and inspect its proposed additions.
+4. Configure the approved responder topic, switch to write mode, and invoke the
+   Lambda manually while the prefix list is unattached. Verify all feed CIDRs
+   are present and no existing entry was removed.
+5. Request/confirm the regional inbound SG rule quota (recommended minimum 250
+   for the captured QA counts) and verify the rules-per-SG × SGs-per-ENI limit.
+6. Confirm Global Accelerator client-IP behavior for this endpoint. Use VPC Flow
+   Logs to prove which source address the SFTP backend security group sees.
+7. Preserve the direct CIDR rules. Add the approved SG ID and set attachment
+   approval true, then review/apply the new TCP/22 prefix-list rule.
+8. Test allowed and denied SFTP paths and inspect VPC Flow Logs and alarms.
+9. Enable the SNS and daily triggers only after the manual update is stable.
+10. Remove redundant direct rules in a separate reviewed change with an explicit
+    rollback window. Never combine initial attachment and legacy-rule deletion.
+
+### Success criteria
+
+- the live account/Region and Terraform plan are independently reviewed;
+- the prefix list contains every current published Global Accelerator IPv4 CIDR;
+- a run never sends `RemoveEntries`;
+- the approved SG accepts the reference without quota errors;
+- expected SFTP succeeds and an unapproved source is denied;
+- VPC Flow Logs confirm the source-address assumption;
+- all four alarms are tested or have documented evidence; and
+- the old rules are retained until the new path is proven.
 
 ## Local verification
 
@@ -179,63 +338,18 @@ terraform -chdir=terraform init -backend=false
 terraform -chdir=terraform validate
 ```
 
-`terraform init` generates `terraform/.terraform.lock.hcl`; commit that generated
-lock file. Tests use in-memory EC2 and CloudWatch fakes and never contact AWS.
+Tests use in-memory EC2 and CloudWatch fakes and do not contact or modify AWS.
+No command in this repository automatically deploys or destroys resources.
 
-## Configuration
+## Rollback and emergency handling
 
-Copy the example and replace only approved values:
+During migration, restore/retain direct rules before removing the prefix-list
+reference. To roll back the new reference, set `security_group_ids = []` and
+apply, then disable triggers while retaining the prefix list and logs for
+investigation.
 
-```bash
-cp terraform/terraform.tfvars.example terraform/terraform.tfvars
-```
-
-The important inputs are:
-
-| Input | Guidance |
-|---|---|
-| `account_id` | Shared File Services account ID; the provider refuses any other account. |
-| `region` | Region containing the existing SFTP security group. |
-| `max_entries` | Current IPv4 feed count plus reviewed add-before-remove headroom, within approved SG quota. |
-| `dry_run` | Start `true`; changing to `false` grants Lambda write permission. |
-| `security_group_ids` | Start empty; add approved IDs only after seeding and verification. |
-| `security_group_attachment_approved` | Leave false until Flow Logs, client-IP behavior, feed coverage, quotas, and the populated list are reviewed. |
-| `alarm_topic_arn` | Optional in dry-run mode and required in write mode; use an existing responder topic in the same account and Region. |
-| `regional_sns_principal` | Set according to AWS cross-Region SNS guidance if deploying Lambda in an opt-in Region. |
-
-## Staged rollout
-
-1. Configure the team's approved Terraform backend outside this module or add
-   its reviewed backend block before production use.
-2. Authenticate to the Shared File Services account and verify the account ID.
-3. Confirm the existing rules are IPv4 and save a reviewed legacy-rule export
-   outside this public repository if it is considered sensitive.
-4. Check the current Global Accelerator IPv4 count, prefix-list quota, security-
-   group rule quota, and the 49-rule migration overlap.
-5. Apply with `dry_run = true` and `security_group_ids = []`.
-6. Invoke Lambda or wait for a trigger; review its plan, metrics, and logs.
-7. Configure an alarm topic with confirmed responders, set `dry_run = false`,
-   apply, invoke Lambda, and verify the unattached list.
-8. Confirm whether Global Accelerator preserves original client IP addresses for
-   this endpoint. Use VPC Flow Logs to prove which sources the SFTP security
-   group actually sees. Do not attach this list if the backend sees client IPs.
-9. Add only the approved security-group ID, set
-   `security_group_attachment_approved = true`, and apply the TCP/22 reference.
-10. Test SFTP connectivity and confirm expected sources in VPC Flow Logs.
-11. Remove legacy direct CIDR rules in a separate reviewed Terraform change.
-
-## Rollback
-
-1. Restore or retain the legacy CIDR rules before removing the prefix-list rule.
-2. Set `security_group_ids = []` and apply to remove the Terraform-owned TCP/22
-   prefix-list reference.
-3. Set `enable_triggers = false` and apply to stop SNS and daily invocations.
-4. Keep the prefix list and logs during investigation; destroy them only through
-   a separately reviewed Terraform change.
-
-For an emergency revocation, do not raise `max_removal_percent` blindly. First
-restore or retain known-good access, confirm the CIDRs to revoke, then make a
-reviewed one-time prefix-list change or temporarily increase the threshold for
-exactly one reconciliation. Re-run Terraform/Lambda verification afterward.
-
-No command in this repository automatically deploys or destroys AWS resources.
+If a retained CIDR must be revoked urgently, do not add automatic deletion back
+to Lambda. Confirm the exact CIDR and access impact, preserve known-good SFTP
+access, perform a separately approved one-time prefix-list change, and verify
+the resulting version and Flow Logs. The next append-only run will not recreate
+that CIDR unless it is still present in AWS's current publication.

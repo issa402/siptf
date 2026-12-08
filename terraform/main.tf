@@ -115,17 +115,16 @@ resource "aws_lambda_function" "reconciler" {
 
   environment {
     variables = {
-      PREFIX_LIST_ID      = aws_ec2_managed_prefix_list.global_accelerator.id
-      IP_TOPIC_ARN        = local.ip_topic_arn
-      DRY_RUN             = tostring(var.dry_run)
-      MAX_REMOVAL_PERCENT = tostring(var.max_removal_percent)
+      PREFIX_LIST_ID = aws_ec2_managed_prefix_list.global_accelerator.id
+      IP_TOPIC_ARN   = local.ip_topic_arn
+      DRY_RUN        = tostring(var.dry_run)
     }
   }
 
   lifecycle {
     precondition {
       condition     = var.dry_run || var.alarm_topic_arn != null
-      error_message = "Write mode requires alarm_topic_arn with confirmed responders."
+      error_message = "Write mode requires a configured alarm_topic_arn; subscription delivery must be tested operationally."
     }
   }
 
@@ -183,6 +182,13 @@ resource "aws_lambda_permission" "daily" {
 }
 
 # Add security groups only after the prefix list has been seeded and verified.
+# Read the list only when an attachment is requested. The explicit approval flag
+# remains the human gate; this data check prevents attaching an empty list.
+data "aws_ec2_managed_prefix_list" "populated" {
+  count = length(var.security_group_ids) > 0 ? 1 : 0
+  id    = aws_ec2_managed_prefix_list.global_accelerator.id
+}
+
 resource "aws_vpc_security_group_ingress_rule" "sftp" {
   for_each = var.security_group_ids
 
@@ -199,9 +205,10 @@ resource "aws_vpc_security_group_ingress_rule" "sftp" {
     precondition {
       condition = (
         var.security_group_attachment_approved &&
-        !var.dry_run
+        !var.dry_run &&
+        length(data.aws_ec2_managed_prefix_list.populated[0].entries) > 0
       )
-      error_message = "Security-group attachment requires write mode and explicit approval after the prefix list is populated and source-IP behavior is verified."
+      error_message = "Security-group attachment requires write mode, a populated prefix list, and explicit approval after source-IP behavior is verified."
     }
   }
 }
@@ -210,14 +217,6 @@ locals {
   custom_alarms = {
     drift = {
       metric     = "DriftCount"
-      operator   = "GreaterThanThreshold"
-      threshold  = 0
-      period     = 300
-      evaluation = 1
-      missing    = "ignore"
-    }
-    removal_blocked = {
-      metric     = "RemovalBlocked"
       operator   = "GreaterThanThreshold"
       threshold  = 0
       period     = 300

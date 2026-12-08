@@ -151,7 +151,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.additions, {"10.0.2.0/24"})
         self.assertEqual(plan.retained, {"10.0.0.0/24"})
 
-    def test_rejects_add_before_remove_capacity_overflow(self):
+    def test_rejects_append_only_capacity_overflow(self):
         with self.assertRaisesRegex(ValueError, "capacity"):
             reconciler.build_plan(
                 current={"10.0.0.0/24", "10.0.1.0/24"},
@@ -268,6 +268,52 @@ class ReconciliationTests(unittest.TestCase):
                 dry_run=False,
             )
 
+    def test_rejects_unexpected_version_after_update(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24"})
+        metadata = ec2.describe_managed_prefix_lists(
+            PrefixListIds=["pl-0123456789abcdef0"]
+        )["PrefixLists"][0]
+
+        with patch.object(
+            reconciler,
+            "_snapshot",
+            return_value=(
+                {**metadata, "Version": metadata["Version"] + 2},
+                {"10.0.0.0/24", "10.0.1.0/24"},
+            ),
+        ), self.assertRaisesRegex(RuntimeError, "differ"):
+            reconciler._modify_and_verify(
+                ec2,
+                self.context,
+                "pl-0123456789abcdef0",
+                metadata,
+                {"10.0.0.0/24"},
+                additions={"10.0.1.0/24"},
+            )
+
+    def test_rejects_unexpected_entries_after_update(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24"})
+        metadata = ec2.describe_managed_prefix_lists(
+            PrefixListIds=["pl-0123456789abcdef0"]
+        )["PrefixLists"][0]
+
+        with patch.object(
+            reconciler,
+            "_snapshot",
+            return_value=(
+                {**metadata, "Version": metadata["Version"] + 1},
+                {"10.0.0.0/24"},
+            ),
+        ), self.assertRaisesRegex(RuntimeError, "differ"):
+            reconciler._modify_and_verify(
+                ec2,
+                self.context,
+                "pl-0123456789abcdef0",
+                metadata,
+                {"10.0.0.0/24"},
+                additions={"10.0.1.0/24"},
+            )
+
     def test_rejects_unexpected_event(self):
         with self.assertRaisesRegex(ValueError, "trigger"):
             reconciler.validate_event({"anything": "else"}, "arn:expected")
@@ -358,7 +404,7 @@ class ReconciliationTests(unittest.TestCase):
         metric_names = {
             item["MetricName"] for item in cloudwatch.calls[-1]["MetricData"]
         }
-        self.assertNotIn("CheckCompleted", metric_names)
+        self.assertNotIn("DailyCheckCompleted", metric_names)
 
 
 if __name__ == "__main__":
