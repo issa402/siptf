@@ -18,6 +18,7 @@ state must use the team's existing approved backend.
 
 Detailed handoff material:
 
+- [Tomorrow handoff: proven QA state, current behavior, and exact-mirror upgrade](docs/tomorrow-handoff.md)
 - [Current implementation, AWS behavior, alerts, quota, and cost](docs/current-implementation.md)
 - [Current roadblock, legacy-list evidence, hypotheses, and decision options](docs/roadblock-and-options.md)
 - [Non-deployed reviewed-subset proof of concept](alternatives/scoped-subset/README.md)
