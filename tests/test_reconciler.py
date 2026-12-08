@@ -1,6 +1,7 @@
 """Tests for the IPv4 Global Accelerator prefix-list reconciler."""
 
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -110,6 +111,19 @@ class FakeCloudWatch:
 
     def put_metric_data(self, **request):
         self.calls.append(request)
+
+
+class FakeTable:
+    def __init__(self, item=None):
+        self.item = item
+        self.put_calls = []
+
+    def get_item(self, **request):
+        return {"Item": self.item} if self.item else {}
+
+    def put_item(self, **request):
+        self.put_calls.append(request)
+        self.item = request["Item"]
 
 
 class FakeContext:
@@ -440,15 +454,30 @@ class ReconciliationTests(unittest.TestCase):
             reconciler.validate_event({"trigger": "daily-compliance"}, "arn:expected"),
             "daily",
         )
+        raw = feed(record("3.2.1.0/24"))
         event = {
             "Records": [
                 {
                     "EventSource": "aws:sns",
-                    "Sns": {"TopicArn": "arn:expected"},
+                    "Sns": {
+                        "TopicArn": "arn:expected",
+                        "Message": json.dumps({
+                            "url": reconciler.FEED_URL,
+                            "synctoken": "1796500000",
+                            "md5": hashlib.md5(raw, usedforsecurity=False).hexdigest(),
+                        }),
+                    },
                 }
             ]
         }
         self.assertEqual(reconciler.validate_event(event, "arn:expected"), "sns")
+
+    def test_rejects_matching_sns_token_with_wrong_checksum(self):
+        raw = feed(record("3.2.1.0/24"))
+        notice = reconciler.Notice(token=1796500000, md5="0" * 32)
+
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            reconciler.validate_notice_publication(notice, raw)
 
     def test_handler_downloads_current_feed_for_either_trigger(self):
         ec2 = FakeEC2(entries={"3.2.1.0/24"})
@@ -459,6 +488,10 @@ class ReconciliationTests(unittest.TestCase):
                 "arn:aws:sns:us-east-1:806199016981:AmazonIpSpaceChanged"
             ),
             "DRY_RUN": "true",
+            "AUTOMATIC_REMOVAL_ENABLED": "false",
+            "MAX_REMOVAL_PERCENT": "10",
+            "MAX_REMOVALS_PER_RUN": "25",
+            "STATE_TABLE": "test-state",
         }
 
         with patch.dict(os.environ, env, clear=True):
@@ -467,6 +500,7 @@ class ReconciliationTests(unittest.TestCase):
                 FakeContext(),
                 ec2=ec2,
                 cloudwatch=cloudwatch,
+                table=FakeTable(),
                 downloader=lambda: feed(record("3.2.1.0/24")),
             )
 
@@ -482,6 +516,10 @@ class ReconciliationTests(unittest.TestCase):
             "PREFIX_LIST_ID": "pl-0123456789abcdef0",
             "IP_TOPIC_ARN": "arn:aws:sns:us-east-1:806199016981:OtherTopic",
             "DRY_RUN": "true",
+            "AUTOMATIC_REMOVAL_ENABLED": "false",
+            "MAX_REMOVAL_PERCENT": "10",
+            "MAX_REMOVALS_PER_RUN": "25",
+            "STATE_TABLE": "test-state",
         }
 
         with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(
@@ -492,6 +530,7 @@ class ReconciliationTests(unittest.TestCase):
                 FakeContext(),
                 ec2=FakeEC2(),
                 cloudwatch=FakeCloudWatch(),
+                table=FakeTable(),
                 downloader=lambda: feed(record("3.2.1.0/24")),
             )
 
@@ -501,10 +540,27 @@ class ReconciliationTests(unittest.TestCase):
             "PREFIX_LIST_ID": "pl-0123456789abcdef0",
             "IP_TOPIC_ARN": topic,
             "DRY_RUN": "true",
+            "AUTOMATIC_REMOVAL_ENABLED": "false",
+            "MAX_REMOVAL_PERCENT": "10",
+            "MAX_REMOVALS_PER_RUN": "25",
+            "STATE_TABLE": "test-state",
         }
         event = {
             "Records": [
-                {"EventSource": "aws:sns", "Sns": {"TopicArn": topic}}
+                {
+                    "EventSource": "aws:sns",
+                    "Sns": {
+                        "TopicArn": topic,
+                        "Message": json.dumps({
+                            "url": reconciler.FEED_URL,
+                            "synctoken": "1796500000",
+                            "md5": hashlib.md5(
+                                feed(record("3.2.1.0/24")),
+                                usedforsecurity=False,
+                            ).hexdigest(),
+                        }),
+                    },
+                }
             ]
         }
         cloudwatch = FakeCloudWatch()
@@ -515,6 +571,7 @@ class ReconciliationTests(unittest.TestCase):
                 FakeContext(),
                 ec2=FakeEC2(entries={"3.2.1.0/24"}),
                 cloudwatch=cloudwatch,
+                table=FakeTable(),
                 downloader=lambda: feed(record("3.2.1.0/24")),
             )
 
