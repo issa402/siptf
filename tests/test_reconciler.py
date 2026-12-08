@@ -48,14 +48,22 @@ class FakePaginator:
 
     def paginate(self, **kwargs):
         self.ec2.target_versions.append(kwargs["TargetVersion"])
-        return [{"Entries": [{"Cidr": cidr} for cidr in sorted(self.ec2.entries)]}]
+        return [{"Entries": [
+            {"Cidr": cidr, "Description": self.ec2.descriptions.get(cidr, "")}
+            for cidr in sorted(self.ec2.entries)
+        ]}]
 
 
 class FakeEC2:
     """Immediate, in-memory model of the EC2 prefix-list APIs used by Lambda."""
 
-    def __init__(self, entries=(), max_entries=20):
+    def __init__(self, entries=(), max_entries=20, descriptions=None):
         self.entries = set(entries)
+        self.descriptions = {
+            cidr: "AWS Global Accelerator" for cidr in self.entries
+        }
+        if descriptions:
+            self.descriptions.update(descriptions)
         self.max_entries = max_entries
         self.version = 1
         self.modify_calls = []
@@ -84,9 +92,14 @@ class FakeEC2:
             raise RuntimeError("stale version")
         self.modify_calls.append(request)
         self.entries.update(item["Cidr"] for item in request.get("AddEntries", []))
+        self.descriptions.update(
+            {item["Cidr"]: item.get("Description", "") for item in request.get("AddEntries", [])}
+        )
         self.entries.difference_update(
             item["Cidr"] for item in request.get("RemoveEntries", [])
         )
+        for item in request.get("RemoveEntries", []):
+            self.descriptions.pop(item["Cidr"], None)
         self.version += 1
         return {"PrefixList": {"Version": self.version}}
 
@@ -209,6 +222,23 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(ec2.modify_calls, [])
         self.assertEqual(result.remaining_drift, 2)
         self.assertEqual(result.extra_count, 1)
+
+    def test_unknown_entry_ownership_blocks_reconciliation(self):
+        ec2 = FakeEC2(
+            entries={"10.0.0.0/24"},
+            descriptions={"10.0.0.0/24": "Manually managed exception"},
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "ownership"):
+            reconciler.reconcile(
+                ec2=ec2,
+                cloudwatch=self.cloudwatch,
+                context=self.context,
+                prefix_list_id="pl-0123456789abcdef0",
+                desired={"10.0.1.0/24"},
+                dry_run=False,
+                automatic_removal_enabled=True,
+            )
 
     def test_adds_before_removing_and_finishes_as_exact_mirror(self):
         ec2 = FakeEC2(entries={"10.0.0.0/24"})
