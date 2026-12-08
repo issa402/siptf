@@ -28,8 +28,7 @@ class Plan(NamedTuple):
     """The deterministic difference between current and desired CIDRs."""
 
     additions: set[str]
-    removals: set[str]
-    removal_blocked: bool
+    retained: set[str]
     capacity_utilization: float
 
 
@@ -37,7 +36,7 @@ class Result(NamedTuple):
     """The outcome returned to tests and direct operator invocations."""
 
     remaining_drift: int
-    removal_blocked: bool
+    retained_count: int
     desired_count: int
     current_count: int
 
@@ -115,28 +114,23 @@ def build_plan(
     current: set[str],
     desired: set[str],
     max_entries: int,
-    max_removal_percent: int,
 ) -> Plan:
-    """Calculate safe additions and removals without mutating either input set."""
+    """Calculate missing and retained CIDRs without removing existing entries."""
     if max_entries <= 0:
         raise ValueError("Prefix-list capacity must be positive")
-    if not 0 <= max_removal_percent <= 100:
-        raise ValueError("Removal percentage must be between 0 and 100")
 
     additions = desired - current
-    removals = current - desired
-    add_before_remove_size = len(current | desired)
-    if add_before_remove_size > max_entries:
+    retained = current - desired
+    required_size = len(current | desired)
+    if required_size > max_entries:
         raise ValueError(
-            "Add-before-remove would exceed prefix-list capacity; increase capacity"
+            "Adding desired entries would exceed prefix-list capacity; increase capacity"
         )
 
-    removal_percent = 0 if not current else 100 * len(removals) / len(current)
     return Plan(
         additions=additions,
-        removals=removals,
-        removal_blocked=bool(removals) and removal_percent > max_removal_percent,
-        capacity_utilization=100 * add_before_remove_size / max_entries,
+        retained=retained,
+        capacity_utilization=100 * required_size / max_entries,
     )
 
 
@@ -186,12 +180,10 @@ def _modify_and_verify(
     metadata: dict,
     current: set[str],
     additions: Iterable[str] = (),
-    removals: Iterable[str] = (),
 ) -> tuple[dict, set[str]]:
-    """Apply one version-guarded EC2 update and verify its complete result."""
+    """Add one version-guarded CIDR batch and verify its complete result."""
     addition_set = set(additions)
-    removal_set = set(removals)
-    if not addition_set and not removal_set:
+    if not addition_set:
         return metadata, set(current)
     if context.get_remaining_time_in_millis() < 30_000:
         raise TimeoutError("Insufficient Lambda time to update and verify prefix list")
@@ -205,16 +197,11 @@ def _modify_and_verify(
             {"Cidr": cidr, "Description": "AWS Global Accelerator"}
             for cidr in sorted(addition_set)
         ]
-    if removal_set:
-        request["RemoveEntries"] = [
-            {"Cidr": cidr} for cidr in sorted(removal_set)
-        ]
-
     audit("prefix_list_update_requested", **request)
     ec2.modify_managed_prefix_list(**request)
     expected_version = metadata["Version"] + 1
     updated, actual = _snapshot(ec2, prefix_list_id, context, expected_version)
-    expected_entries = (current | addition_set) - removal_set
+    expected_entries = current | addition_set
     if updated["Version"] != expected_version or actual != expected_entries:
         raise RuntimeError("Prefix-list version or entries differ from the requested update")
     audit(
@@ -233,10 +220,10 @@ def _publish_metrics(
     capacity_utilization: float,
     daily: bool,
 ) -> None:
-    """Publish drift, safety, capacity, and heartbeat metrics for alarms."""
+    """Publish missing, retained, capacity, and daily heartbeat metrics."""
     values = {
         "DriftCount": result.remaining_drift,
-        "RemovalBlocked": int(result.removal_blocked),
+        "RetainedNotInFeed": result.retained_count,
         "CapacityUtilization": capacity_utilization,
     }
     if daily:
@@ -263,16 +250,14 @@ def reconcile(
     prefix_list_id: str,
     desired: set[str],
     dry_run: bool,
-    max_removal_percent: int,
     daily: bool = False,
 ) -> Result:
-    """Reconcile desired CIDRs, adding before conditionally removing entries."""
+    """Add missing desired CIDRs while retaining every existing entry."""
     metadata, current = _snapshot(ec2, prefix_list_id, context)
     plan = build_plan(
         current=current,
         desired=desired,
         max_entries=metadata["MaxEntries"],
-        max_removal_percent=max_removal_percent,
     )
     audit(
         "reconciliation_plan",
@@ -280,8 +265,7 @@ def reconcile(
         version=metadata["Version"],
         dry_run=dry_run,
         additions=sorted(plan.additions),
-        removals=sorted(plan.removals),
-        removal_blocked=plan.removal_blocked,
+        retained_not_in_feed=sorted(plan.retained),
     )
 
     if not dry_run:
@@ -294,20 +278,10 @@ def reconcile(
                 current,
                 additions=addition_batch,
             )
-        if not plan.removal_blocked:
-            for removal_batch in batches(plan.removals):
-                metadata, current = _modify_and_verify(
-                    ec2,
-                    context,
-                    prefix_list_id,
-                    metadata,
-                    current,
-                    removals=removal_batch,
-                )
 
     result = Result(
-        remaining_drift=len(current ^ desired),
-        removal_blocked=plan.removal_blocked,
+        remaining_drift=len(desired - current),
+        retained_count=len(plan.retained),
         desired_count=len(desired),
         current_count=len(current),
     )
@@ -339,12 +313,11 @@ def validate_event(event: object, expected_topic_arn: str) -> str:
     return "sns"
 
 
-def _configuration() -> tuple[str, str, bool, int]:
+def _configuration() -> tuple[str, str, bool]:
     """Validate all Lambda environment variables at the system boundary."""
     prefix_list_id = os.environ.get("PREFIX_LIST_ID", "")
     topic_arn = os.environ.get("IP_TOPIC_ARN", "")
     dry_run_value = os.environ.get("DRY_RUN", "")
-    removal_value = os.environ.get("MAX_REMOVAL_PERCENT", "")
 
     if not PREFIX_LIST_ID_PATTERN.fullmatch(prefix_list_id):
         raise ValueError("PREFIX_LIST_ID is invalid")
@@ -352,12 +325,7 @@ def _configuration() -> tuple[str, str, bool, int]:
         raise ValueError("IP_TOPIC_ARN is invalid")
     if dry_run_value not in {"true", "false"}:
         raise ValueError("DRY_RUN must be true or false")
-    if not removal_value.isascii() or not removal_value.isdecimal():
-        raise ValueError("MAX_REMOVAL_PERCENT must be an integer")
-    max_removal_percent = int(removal_value)
-    if not 0 <= max_removal_percent <= 100:
-        raise ValueError("MAX_REMOVAL_PERCENT must be between 0 and 100")
-    return prefix_list_id, topic_arn, dry_run_value == "true", max_removal_percent
+    return prefix_list_id, topic_arn, dry_run_value == "true"
 
 
 def run(
@@ -369,7 +337,7 @@ def run(
     downloader: Callable[[], bytes] = download_feed,
 ) -> Result:
     """Validate a trigger, fetch the current publication, and reconcile it."""
-    prefix_list_id, topic_arn, dry_run, max_removal_percent = _configuration()
+    prefix_list_id, topic_arn, dry_run = _configuration()
     trigger = validate_event(event, topic_arn)
     desired = parse_global_accelerator_ipv4(downloader())
     audit("reconciliation_started", trigger=trigger, desired_count=len(desired))
@@ -380,7 +348,6 @@ def run(
         prefix_list_id=prefix_list_id,
         desired=desired,
         dry_run=dry_run,
-        max_removal_percent=max_removal_percent,
         daily=trigger == "daily",
     )
 
