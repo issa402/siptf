@@ -288,6 +288,192 @@ The prefix-list `entry` block is ignored by Terraform after creation because
 Lambda owns the entries. Terraform continues to own the list identity,
 capacity, IAM, triggers, alarm definitions, and optional SG rule.
 
+## Operator runbook: first deployment and invocation
+
+### 1. Confirm Terraform ownership before applying
+
+Run from the company repository with credentials for the Shared File Services
+account. First confirm the account and caller:
+
+```bash
+aws sts get-caller-identity
+```
+
+Use the team's approved Terraform backend. If the prefix list, Lambda, role, or
+alarms already exist in AWS but are not recorded in this Terraform state, stop.
+Import/adopt the existing resources through the company process before applying.
+Do not approve a plan that unexpectedly replaces the populated prefix list,
+Lambda, security group, or another existing resource.
+
+### 2. Create a private QA variables file
+
+Do not commit real account IDs, topic ARNs, or security-group IDs. Start with:
+
+```hcl
+account_id = "REPLACE_WITH_SHARED_FILE_SERVICES_ACCOUNT"
+region     = "REPLACE_WITH_QA_REGION"
+
+name        = "sftp-global-accelerator-ipv4"
+max_entries = 200
+
+dry_run                   = true
+automatic_removal_enabled = false
+max_removal_percent       = 10
+max_removals_per_run      = 10
+
+enable_triggers                    = false
+security_group_ids                 = []
+security_group_attachment_approved = false
+alarm_topic_arn                    = null
+
+tags = {
+  Environment = "qa"
+  Service     = "shared-file-services"
+}
+```
+
+This first phase is read-only, has no automatic invocations, and creates no SG
+attachment.
+
+### 3. Initialize, validate, plan, and apply the read-only phase
+
+```bash
+terraform -chdir=terraform init
+terraform -chdir=terraform fmt -check
+terraform -chdir=terraform validate
+terraform -chdir=terraform plan -var-file=qa.tfvars -out=qa.tfplan
+terraform -chdir=terraform apply qa.tfplan
+```
+
+Before `apply`, confirm the plan targets the expected account/Region, keeps
+`security_group_ids` empty, leaves triggers disabled, and does not replace an
+existing populated prefix list.
+
+### 4. Invoke Lambda manually in dry-run
+
+Get the deployed function name:
+
+```bash
+terraform -chdir=terraform output -raw lambda_name
+```
+
+Invoke it with the exact daily-compliance event, replacing the placeholders:
+
+```bash
+aws lambda invoke \
+  --region REPLACE_WITH_QA_REGION \
+  --function-name REPLACE_WITH_LAMBDA_NAME \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"trigger":"daily-compliance"}' \
+  /tmp/sftp-ga-dry-run.json
+
+python3 -m json.tool /tmp/sftp-ga-dry-run.json
+```
+
+Expected dry-run behavior:
+
+- downloads the fixed AWS `ip-ranges.json` URL;
+- selects exact IPv4 records tagged `GLOBALACCELERATOR`;
+- reads but does not modify the prefix list;
+- does not write the DynamoDB watermark;
+- logs the exact proposed additions and removals; and
+- returns counts such as `remaining_drift`, `extra_count`, `removed_count`,
+  `removal_blocked`, `desired_count`, and `current_count`.
+
+If the list is empty, `remaining_drift` should approximately equal the current
+published GA IPv4 count. If the list already matches, it should be zero. A
+nonzero `extra_count` means the list contains CIDRs absent from the current feed.
+
+Inspect the structured logs:
+
+```bash
+aws logs tail "/aws/lambda/REPLACE_WITH_LAMBDA_NAME" \
+  --region REPLACE_WITH_QA_REGION \
+  --since 30m
+```
+
+### 5. Enable additions, but keep removal and triggers disabled
+
+After reviewing the dry-run plan, configure the confirmed responder topic and
+change only these values:
+
+```hcl
+dry_run                   = false
+automatic_removal_enabled = false
+enable_triggers            = false
+alarm_topic_arn            = "REPLACE_WITH_APPROVED_RESPONDER_TOPIC_ARN"
+```
+
+Create a new saved plan, review it, apply it, and invoke Lambda manually again.
+The IAM role now receives `ec2:ModifyManagedPrefixList` for only this prefix
+list. Lambda adds missing CIDRs, verifies every new EC2 version, and establishes
+the DynamoDB feed/ownership baseline. It does not remove extra entries.
+
+Expected successful baseline result:
+
+- all published GA IPv4 CIDRs are present;
+- `remaining_drift = 0` when there are no extra entries;
+- `removed_count = 0`; and
+- the prefix list remains unattached because `security_group_ids = []`.
+
+If extra CIDRs exist on this first baseline run, removal remains blocked. Review
+them individually. Unknown/manual exceptions must be moved to a separate
+prefix list or SG rule; they are not silently adopted or deleted.
+
+### 6. Enable guarded removal only after reviewing the baseline
+
+When the owner approves exact mirroring, change:
+
+```hcl
+automatic_removal_enabled = true
+```
+
+Keep the default limits unless a separately reviewed change approves different
+values. Plan/apply and manually invoke again. Lambda will:
+
+1. add and verify every missing CIDR;
+2. publish the removal-proposed audit metric;
+3. remove only previously tracked Lambda-managed CIDRs absent from the feed;
+4. block removal when either limit is exceeded; and
+5. verify the final prefix-list set exactly matches the publication.
+
+`RemovalProposed` alarm evaluation and email delivery are asynchronous. The
+Lambda publishes the metric before the EC2 removal request, but an email is not
+guaranteed to arrive before the change completes.
+
+### 7. Enable automatic checks
+
+Only after the manual add/remove runs are verified, set:
+
+```hcl
+enable_triggers = true
+```
+
+After the reviewed apply:
+
+- the AWS-owned `AmazonIpSpaceChanged` SNS topic invokes Lambda when AWS
+  republishes its IP ranges; and
+- EventBridge invokes the same Lambda daily at 05:15 UTC as a fallback.
+
+Both triggers use the deployed `DRY_RUN` and removal settings. An event cannot
+override them.
+
+### 8. Attach the prefix list separately
+
+Automatic synchronization and SG attachment are different changes. Keep the
+existing direct rules during validation. After the inbound-rule quota is high
+enough and Flow Logs confirm the source-address assumption, set the approved SG
+IDs and attachment gate in a separate plan:
+
+```hcl
+security_group_ids                 = ["REPLACE_WITH_APPROVED_SG_ID"]
+security_group_attachment_approved = true
+```
+
+With `max_entries = 200` and approximately 38 existing direct rules, temporary
+overlap needs roughly 238 inbound-rule quota units; the current recommendation
+is at least 250 after verifying the live count and regional quota.
+
 ## Security and failure behavior
 
 - IPv6 is excluded by design.
