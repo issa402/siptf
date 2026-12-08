@@ -141,7 +141,7 @@ class FeedTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
-    def test_calculates_additions_and_retained_entries(self):
+    def test_calculates_additions_and_removals(self):
         plan = reconciler.build_plan(
             current={"10.0.0.0/24", "10.0.1.0/24"},
             desired={"10.0.1.0/24", "10.0.2.0/24"},
@@ -149,9 +149,9 @@ class PlanTests(unittest.TestCase):
         )
 
         self.assertEqual(plan.additions, {"10.0.2.0/24"})
-        self.assertEqual(plan.retained, {"10.0.0.0/24"})
+        self.assertEqual(plan.removals, {"10.0.0.0/24"})
 
-    def test_rejects_append_only_capacity_overflow(self):
+    def test_rejects_add_before_remove_capacity_overflow(self):
         with self.assertRaisesRegex(ValueError, "capacity"):
             reconciler.build_plan(
                 current={"10.0.0.0/24", "10.0.1.0/24"},
@@ -185,10 +185,10 @@ class ReconciliationTests(unittest.TestCase):
         )
 
         self.assertEqual(ec2.modify_calls, [])
-        self.assertEqual(result.remaining_drift, 1)
-        self.assertEqual(result.retained_count, 1)
+        self.assertEqual(result.remaining_drift, 2)
+        self.assertEqual(result.extra_count, 1)
 
-    def test_adds_missing_entry_and_never_removes_existing_entry(self):
+    def test_adds_before_removing_and_finishes_as_exact_mirror(self):
         ec2 = FakeEC2(entries={"10.0.0.0/24"})
 
         result = reconciler.reconcile(
@@ -198,17 +198,22 @@ class ReconciliationTests(unittest.TestCase):
             prefix_list_id="pl-0123456789abcdef0",
             desired={"10.0.1.0/24"},
             dry_run=False,
+            automatic_removal_enabled=True,
+            max_removal_percent=100,
+            max_removals_per_run=10,
         )
 
-        self.assertEqual(len(ec2.modify_calls), 1)
+        self.assertEqual(len(ec2.modify_calls), 2)
         self.assertIn("AddEntries", ec2.modify_calls[0])
         self.assertNotIn("RemoveEntries", ec2.modify_calls[0])
-        self.assertEqual(ec2.entries, {"10.0.0.0/24", "10.0.1.0/24"})
+        self.assertIn("RemoveEntries", ec2.modify_calls[1])
+        self.assertNotIn("AddEntries", ec2.modify_calls[1])
+        self.assertEqual(ec2.entries, {"10.0.1.0/24"})
         self.assertEqual(result.remaining_drift, 0)
-        self.assertEqual(result.retained_count, 1)
-        self.assertEqual(ec2.target_versions, [1, 2])
+        self.assertEqual(result.removed_count, 1)
+        self.assertEqual(ec2.target_versions, [1, 2, 3])
 
-    def test_retained_entry_is_reported_as_metric_not_removed(self):
+    def test_removal_disabled_reports_blocked_without_removing(self):
         ec2 = FakeEC2(entries={"10.0.0.0/24", "10.0.1.0/24"})
 
         result = reconciler.reconcile(
@@ -218,18 +223,59 @@ class ReconciliationTests(unittest.TestCase):
             prefix_list_id="pl-0123456789abcdef0",
             desired={"10.0.2.0/24"},
             dry_run=False,
+            automatic_removal_enabled=False,
         )
 
         self.assertEqual(len(ec2.modify_calls), 1)
         self.assertIn("AddEntries", ec2.modify_calls[0])
         self.assertTrue(all("RemoveEntries" not in call for call in ec2.modify_calls))
-        self.assertEqual(result.remaining_drift, 0)
-        self.assertEqual(result.retained_count, 2)
+        self.assertEqual(result.remaining_drift, 2)
+        self.assertEqual(result.extra_count, 2)
+        self.assertTrue(result.removal_blocked)
         metric_values = {
             item["MetricName"]: item["Value"]
             for item in self.cloudwatch.calls[-1]["MetricData"]
         }
-        self.assertEqual(metric_values["RetainedNotInFeed"], 2)
+        self.assertEqual(metric_values["RemovalBlocked"], 1)
+
+    def test_removal_threshold_blocks_large_feed_shrink(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"})
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired={"10.0.2.0/24"},
+            dry_run=False,
+            automatic_removal_enabled=True,
+            max_removal_percent=10,
+            max_removals_per_run=10,
+        )
+
+        self.assertEqual(ec2.modify_calls, [])
+        self.assertEqual(ec2.entries, {"10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"})
+        self.assertTrue(result.removal_blocked)
+
+    def test_batches_and_verifies_more_than_one_removal_api_batch(self):
+        current = {f"10.0.{number}.0/24" for number in range(105)} | {"192.0.2.0/24"}
+        ec2 = FakeEC2(entries=current, max_entries=120)
+
+        result = reconciler.reconcile(
+            ec2=ec2,
+            cloudwatch=self.cloudwatch,
+            context=self.context,
+            prefix_list_id="pl-0123456789abcdef0",
+            desired={"192.0.2.0/24"},
+            dry_run=False,
+            automatic_removal_enabled=True,
+            max_removal_percent=100,
+            max_removals_per_run=200,
+        )
+
+        self.assertEqual([len(call["RemoveEntries"]) for call in ec2.modify_calls], [100, 5])
+        self.assertEqual(result.remaining_drift, 0)
+        self.assertEqual(ec2.entries, {"192.0.2.0/24"})
 
     def test_reconciles_more_than_one_ec2_api_batch(self):
         desired = {f"10.0.{number}.0/24" for number in range(105)}
@@ -313,6 +359,25 @@ class ReconciliationTests(unittest.TestCase):
                 {"10.0.0.0/24"},
                 additions={"10.0.1.0/24"},
             )
+
+    def test_removal_update_is_version_guarded_and_verified(self):
+        ec2 = FakeEC2(entries={"10.0.0.0/24", "10.0.1.0/24"})
+        metadata = ec2.describe_managed_prefix_lists(
+            PrefixListIds=["pl-0123456789abcdef0"]
+        )["PrefixLists"][0]
+
+        updated, actual = reconciler._modify_and_verify(
+            ec2,
+            self.context,
+            "pl-0123456789abcdef0",
+            metadata,
+            {"10.0.0.0/24", "10.0.1.0/24"},
+            removals={"10.0.0.0/24"},
+        )
+
+        self.assertEqual(ec2.modify_calls[0]["CurrentVersion"], 1)
+        self.assertEqual(actual, {"10.0.1.0/24"})
+        self.assertEqual(updated["Version"], 2)
 
     def test_rejects_unexpected_event(self):
         with self.assertRaisesRegex(ValueError, "trigger"):
