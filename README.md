@@ -16,6 +16,12 @@ credentials for the Shared File Services AWS account; Terraform creates the
 resources and uploads the Lambda package into that account. Remote Terraform
 state must use the team's existing approved backend.
 
+Detailed handoff material:
+
+- [Current implementation, AWS behavior, alerts, quota, and cost](docs/current-implementation.md)
+- [Current roadblock, legacy-list evidence, hypotheses, and decision options](docs/roadblock-and-options.md)
+- [Non-deployed reviewed-subset proof of concept](alternatives/scoped-subset/README.md)
+
 ## Manager briefing
 
 ### What problem are we solving?
@@ -49,11 +55,12 @@ expired before the current state could be queried again.
 | Address family | IPv4 only | The supplied direct rules were IPv4 CIDRs; IPv6 is out of scope. |
 | Published Global Accelerator CIDRs | 134 | The desired feed set captured during QA. This number can change. |
 | Prefix-list maximum | 200 | Reserved capacity and SG quota weight, not the current populated count. |
+| Prefix-list population | User reports the feed CIDRs are present | Obtain a fresh machine-readable AWS export before treating this as audited live evidence. |
 | Existing direct inbound rules | about 38 | These remain in place during safe overlap. |
 | Prefix-list attachment | Not completed | The manual attempt was rejected by the SG rule quota; no rule was replaced. |
 | Terraform SG attachment | Disabled | `security_group_ids = []` and approval remains false in the safe QA configuration. |
 | Automatic triggers | Disabled in the staged QA configuration | No unattended SNS/daily update should be assumed until a new plan/apply proves it. |
-| Lambda write mode | Conflicting saved evidence | A later local variable file requested write mode, but captured deployed output still showed dry-run. Verify live state before proceeding. |
+| Lambda write mode | It must have run in write mode to populate the list | The currently deployed environment and code hash still require a fresh live query. |
 
 No AWS change is made merely by editing or pushing this repository. A reviewed
 `terraform plan` and an authorized `terraform apply` are still required.
@@ -199,6 +206,11 @@ an approved SNS alarm topic and enabled triggers are applied.
 .
 ├── README.md
 ├── .gitignore
+├── docs/
+│   ├── current-implementation.md
+│   └── roadblock-and-options.md
+├── alternatives/
+│   └── scoped-subset/           # non-deployed exact-match proposal
 ├── lambda/
 │   └── reconciler.py
 ├── terraform/
@@ -226,6 +238,9 @@ the deployed architecture.
 | `terraform/terraform.tfvars.example` | Safe unattached, read-only starting configuration. |
 | `tests/test_reconciler.py` | Offline feed, event, planning, update, and metric tests using fakes. |
 | `.gitignore` | Excludes credentials, local state, plans, caches, ZIPs, and local variable files. |
+| `docs/current-implementation.md` | Detailed code/AWS explanation, alerts, quota math, and estimated cost. |
+| `docs/roadblock-and-options.md` | Evidence and decision analysis for full-feed versus approved-subset behavior. |
+| `alternatives/scoped-subset/` | Isolated, non-deployed exact-CIDR selector proposal; it never performs fuzzy matching or AWS writes. |
 
 ## Python function reference
 
@@ -332,7 +347,8 @@ do not silently switch the Lambda back to automatic deletion.
 
 ```bash
 python3 -m unittest discover -s tests -v
-python3 -m compileall -q lambda tests
+python3 -m unittest discover -s alternatives/scoped-subset/tests -v
+python3 -m compileall -q lambda tests alternatives/scoped-subset
 terraform -chdir=terraform fmt -check
 terraform -chdir=terraform init -backend=false
 terraform -chdir=terraform validate

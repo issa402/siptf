@@ -12,6 +12,7 @@ htmlcov/
 *.tfvars
 *.tfvars.json
 !terraform.tfvars.example
+alternatives/scoped-subset/approved-cidrs.json
 crash.log
 crash.*.log
 

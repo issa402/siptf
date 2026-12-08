@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "change_reference": "REPLACE-WITH-APPROVED-CHANGE-ID",
+  "approved_cidrs": [
+    "192.0.2.0/24",
+    "198.51.100.0/24"
+  ]
+}

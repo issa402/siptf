@@ -16,10 +16,12 @@ class Selection(NamedTuple):
     """Exact relationship between a reviewed manifest and the AWS publication."""
 
     approved: frozenset[str]
-    active: frozenset[str]
+    approved_published: frozenset[str]
     approved_not_published: frozenset[str]
     published_not_approved: frozenset[str]
     manifest_sha256: str
+    change_reference: str
+    feed_sync_token: int
 
 
 class ReviewPlan(NamedTuple):
@@ -27,8 +29,11 @@ class ReviewPlan(NamedTuple):
 
     additions: frozenset[str]
     manual_removal_candidates: frozenset[str]
+    current_approved_not_published: frozenset[str]
     approved_not_published: frozenset[str]
     manifest_sha256: str
+    change_reference: str
+    feed_sync_token: int
 
 
 def _json_object(raw: bytes, label: str) -> dict:
@@ -53,11 +58,14 @@ def _canonical_ipv4(value: object, label: str) -> str:
     return str(network)
 
 
-def _published_ga_ipv4(raw_feed: bytes) -> frozenset[str]:
+def _published_ga_ipv4(raw_feed: bytes) -> tuple[frozenset[str], int]:
     publication = _json_object(raw_feed, "AWS publication")
     token = publication.get("syncToken")
     if not isinstance(token, str) or not token.isascii() or not token.isdecimal():
         raise ValueError("AWS publication syncToken must be a decimal string")
+    sync_token = int(token)
+    if sync_token <= 0:
+        raise ValueError("AWS publication syncToken must be positive")
 
     records = publication.get("prefixes")
     if not isinstance(records, list):
@@ -76,16 +84,15 @@ def _published_ga_ipv4(raw_feed: bytes) -> frozenset[str]:
 
     if not result:
         raise ValueError("AWS publication contains no Global Accelerator IPv4 CIDRs")
-    return frozenset(result)
+    return frozenset(result), sync_token
 
 
-def _approved_ipv4(raw_manifest: bytes) -> frozenset[str]:
+def _approved_ipv4(raw_manifest: bytes) -> tuple[frozenset[str], str]:
     manifest = _json_object(raw_manifest, "Approval manifest")
     if manifest.get("schema_version") != 1:
         raise ValueError("Approval manifest schema_version must equal 1")
-    if not isinstance(manifest.get("change_reference"), str) or not manifest[
-        "change_reference"
-    ].strip():
+    change_reference = manifest.get("change_reference")
+    if not isinstance(change_reference, str) or not change_reference.strip():
         raise ValueError("Approval manifest requires a change_reference")
 
     values = manifest.get("approved_cidrs")
@@ -94,19 +101,21 @@ def _approved_ipv4(raw_manifest: bytes) -> frozenset[str]:
     approved = [_canonical_ipv4(value, "Approval manifest") for value in values]
     if len(set(approved)) != len(approved):
         raise ValueError("Approval manifest contains duplicate CIDRs")
-    return frozenset(approved)
+    return frozenset(approved), change_reference.strip()
 
 
 def select_approved(raw_feed: bytes, raw_manifest: bytes) -> Selection:
     """Select exact approved feed members; never infer from overlap or proximity."""
-    published = _published_ga_ipv4(raw_feed)
-    approved = _approved_ipv4(raw_manifest)
+    published, feed_sync_token = _published_ga_ipv4(raw_feed)
+    approved, change_reference = _approved_ipv4(raw_manifest)
     return Selection(
         approved=approved,
-        active=approved & published,
+        approved_published=approved & published,
         approved_not_published=approved - published,
         published_not_approved=published - approved,
         manifest_sha256=hashlib.sha256(raw_manifest).hexdigest(),
+        change_reference=change_reference,
+        feed_sync_token=feed_sync_token,
     )
 
 
@@ -116,8 +125,13 @@ def build_review_plan(current: set[str], selection: Selection) -> ReviewPlan:
         _canonical_ipv4(value, "Current prefix list") for value in current
     )
     return ReviewPlan(
-        additions=selection.active - canonical_current,
+        additions=selection.approved_published - canonical_current,
         manual_removal_candidates=canonical_current - selection.approved,
+        current_approved_not_published=(
+            canonical_current & selection.approved_not_published
+        ),
         approved_not_published=selection.approved_not_published,
         manifest_sha256=selection.manifest_sha256,
+        change_reference=selection.change_reference,
+        feed_sync_token=selection.feed_sync_token,
     )
