@@ -677,6 +677,56 @@ class ReconciliationTests(unittest.TestCase):
         }
         self.assertNotIn("DailyCheckCompleted", metric_names)
 
+    def test_blocked_removal_preserves_ownership_for_later_approved_run(self):
+        desired = {f"10.0.{number}.0/24" for number in range(10)}
+        stale = "192.0.2.0/24"
+        raw = feed(*(record(cidr) for cidr in sorted(desired)))
+        publication = reconciler.parse_publication(raw)
+        table = FakeTable({
+            "prefix_list_id": "pl-0123456789abcdef0",
+            "token": publication.token,
+            "sha256": publication.sha256,
+            "managed_cidrs": sorted(desired | {stale}),
+        })
+        ec2 = FakeEC2(entries=desired | {stale}, max_entries=20)
+        env = {
+            "PREFIX_LIST_ID": "pl-0123456789abcdef0",
+            "IP_TOPIC_ARN": reconciler.IP_TOPIC_ARN,
+            "DRY_RUN": "false",
+            "AUTOMATIC_REMOVAL_ENABLED": "false",
+            "MAX_REMOVAL_PERCENT": "10",
+            "MAX_REMOVALS_PER_RUN": "10",
+            "STATE_TABLE": "test-state",
+        }
+
+        with patch.dict(os.environ, env, clear=True):
+            first = reconciler.run(
+                {"trigger": "daily-compliance"},
+                FakeContext(),
+                ec2=ec2,
+                cloudwatch=FakeCloudWatch(),
+                table=table,
+                downloader=lambda: raw,
+            )
+
+        self.assertTrue(first.removal_blocked)
+        self.assertIn(stale, table.item["managed_cidrs"])
+
+        env["AUTOMATIC_REMOVAL_ENABLED"] = "true"
+        with patch.dict(os.environ, env, clear=True):
+            second = reconciler.run(
+                {"trigger": "daily-compliance"},
+                FakeContext(),
+                ec2=ec2,
+                cloudwatch=FakeCloudWatch(),
+                table=table,
+                downloader=lambda: raw,
+            )
+
+        self.assertFalse(second.removal_blocked)
+        self.assertEqual(ec2.entries, desired)
+        self.assertEqual(set(table.item["managed_cidrs"]), desired)
+
 
 if __name__ == "__main__":
     unittest.main()

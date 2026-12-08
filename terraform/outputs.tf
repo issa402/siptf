@@ -20,3 +20,8 @@ output "dry_run" {
   value       = var.dry_run
   description = "Whether this deployment can modify prefix-list entries."
 }
+
+output "automatic_removal_enabled" {
+  value       = var.automatic_removal_enabled
+  description = "Whether guarded removal of withdrawn Lambda-owned CIDRs is enabled."
+}

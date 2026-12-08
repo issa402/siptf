@@ -48,6 +48,34 @@ variable "dry_run" {
   default     = true
 }
 
+variable "automatic_removal_enabled" {
+  type        = bool
+  description = "Explicitly allow Lambda to remove Lambda-owned CIDRs that are absent from the validated current AWS publication."
+  default     = false
+}
+
+variable "max_removal_percent" {
+  type        = number
+  description = "Maximum removals as a percentage of the desired publication size; this stable denominator prevents retry bypass."
+  default     = 10
+
+  validation {
+    condition     = var.max_removal_percent >= 0 && var.max_removal_percent <= 10 && floor(var.max_removal_percent) == var.max_removal_percent
+    error_message = "max_removal_percent must be a whole percentage from 0 through 10."
+  }
+}
+
+variable "max_removals_per_run" {
+  type        = number
+  description = "Absolute maximum number of CIDRs that one invocation may remove automatically."
+  default     = 10
+
+  validation {
+    condition     = var.max_removals_per_run >= 0 && var.max_removals_per_run <= 1000 && floor(var.max_removals_per_run) == var.max_removals_per_run
+    error_message = "max_removals_per_run must be a whole number from 0 through 1,000."
+  }
+}
+
 variable "security_group_ids" {
   type        = set(string)
   description = "Existing security groups that receive one inbound TCP/22 rule referencing the populated prefix list."
@@ -82,7 +110,7 @@ variable "alarm_topic_arn" {
 
 variable "capacity_alarm_percent" {
   type        = number
-  description = "Alarm when required append-only prefix-list capacity reaches this percentage."
+  description = "Alarm when the exact mirrored prefix-list population reaches this percentage."
   default     = 85
 
   validation {

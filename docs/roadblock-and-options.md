@@ -75,7 +75,7 @@ exact canonical CIDRs and an explicit policy source.
 
 | Option | Updates | Deletions | Main advantage | Main risk |
 |---|---|---|---|---|
-| A. Current full-feed append-only solution | Automatically adds every newly published GA IPv4 CIDR. | Never automatic. | Lowest maintenance and least chance of missing a new AWS range. | Broadest access; retained stale ranges accumulate; requires about 238 overlap quota with captured counts. |
+| A. Current guarded full-feed mirror | Automatically adds every newly published GA IPv4 CIDR. | Optional, bounded, verified removal of withdrawn Lambda-owned CIDRs. | Lowest maintenance and converges to the current AWS publication. | Broadest access and a valid AWS withdrawal can revoke access; requires about 238 overlap quota with captured counts. |
 | B. Reviewed exact subset | Adds only CIDRs present in both a reviewed manifest and the AWS feed. | Manual review candidates only. | Access matches explicit approval and can use a smaller `max_entries`. | A legitimate new AWS path is not added automatically and can cause an outage. |
 | C. Exact metadata filter | Adds CIDRs matching an approved `region`/`network_border_group` rule. | Policy-dependent. | Automatic and narrower than the entire feed. | Supplied legacy rules do not exhibit one such filter; `GLOBAL` entries complicate it. |
 | D. Keep direct SG rules | Existing manual process continues. | Manual. | No architectural change. | Ongoing drift, duplicated rules, and manual operational work. |
@@ -126,5 +126,5 @@ the included manifest is an example containing documentation-only addresses.
 Leave the populated prefix list unattached and preserve all direct rules. Do not
 request a quota increase merely to make the current design fit until the owner
 confirms Option A. If Option B is chosen, review the proposed selector and
-decide whether the approved manifest drives an append-only Lambda or a simpler
-static Terraform prefix list.
+decide whether the approved manifest drives a separately guarded Lambda or a
+simpler static Terraform prefix list.

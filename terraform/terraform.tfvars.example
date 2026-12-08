@@ -10,6 +10,9 @@ max_entries = 200
 
 # Start read-only, unattached, and without automatic invocations.
 dry_run                            = true
+automatic_removal_enabled          = false
+max_removal_percent                = 10
+max_removals_per_run               = 10
 security_group_ids                 = []
 security_group_attachment_approved = false
 enable_triggers                    = false

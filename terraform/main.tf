@@ -20,6 +20,23 @@ resource "aws_ec2_managed_prefix_list" "global_accelerator" {
   }
 }
 
+# Prevent a valid but older feed from driving destructive reconciliation.
+resource "aws_dynamodb_table" "publication_state" {
+  name         = "${var.name}-publication-state"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "prefix_list_id"
+  tags         = local.common_tags
+
+  attribute {
+    name = "prefix_list_id"
+    type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+}
+
 resource "aws_cloudwatch_log_group" "reconciler" {
   name              = "/aws/lambda/${var.name}"
   retention_in_days = 90
@@ -73,6 +90,17 @@ resource "aws_iam_role_policy" "reconciler" {
         Resource = aws_ec2_managed_prefix_list.global_accelerator.arn
       },
       {
+        Sid      = "ReadPublicationWatermark"
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = aws_dynamodb_table.publication_state.arn
+        Condition = {
+          "ForAllValues:StringEquals" = {
+            "dynamodb:LeadingKeys" = [aws_ec2_managed_prefix_list.global_accelerator.id]
+          }
+        }
+      },
+      {
         Sid      = "WriteFunctionLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
@@ -93,6 +121,17 @@ resource "aws_iam_role_policy" "reconciler" {
         Effect   = "Allow"
         Action   = ["ec2:ModifyManagedPrefixList"]
         Resource = aws_ec2_managed_prefix_list.global_accelerator.arn
+      },
+      {
+        Sid      = "WritePublicationWatermark"
+        Effect   = "Allow"
+        Action   = ["dynamodb:PutItem"]
+        Resource = aws_dynamodb_table.publication_state.arn
+        Condition = {
+          "ForAllValues:StringEquals" = {
+            "dynamodb:LeadingKeys" = [aws_ec2_managed_prefix_list.global_accelerator.id]
+          }
+        }
       }
     ])
   })
@@ -115,9 +154,13 @@ resource "aws_lambda_function" "reconciler" {
 
   environment {
     variables = {
-      PREFIX_LIST_ID = aws_ec2_managed_prefix_list.global_accelerator.id
-      IP_TOPIC_ARN   = local.ip_topic_arn
-      DRY_RUN        = tostring(var.dry_run)
+      PREFIX_LIST_ID            = aws_ec2_managed_prefix_list.global_accelerator.id
+      IP_TOPIC_ARN              = local.ip_topic_arn
+      DRY_RUN                   = tostring(var.dry_run)
+      AUTOMATIC_REMOVAL_ENABLED = tostring(var.automatic_removal_enabled)
+      MAX_REMOVAL_PERCENT       = tostring(var.max_removal_percent)
+      MAX_REMOVALS_PER_RUN      = tostring(var.max_removals_per_run)
+      STATE_TABLE               = aws_dynamodb_table.publication_state.name
     }
   }
 
@@ -125,6 +168,10 @@ resource "aws_lambda_function" "reconciler" {
     precondition {
       condition     = var.dry_run || var.alarm_topic_arn != null
       error_message = "Write mode requires a configured alarm_topic_arn; subscription delivery must be tested operationally."
+    }
+    precondition {
+      condition     = !var.automatic_removal_enabled || (!var.dry_run && var.alarm_topic_arn != null)
+      error_message = "Automatic removal requires write mode and a configured responder alarm topic."
     }
   }
 
@@ -238,6 +285,22 @@ locals {
       period     = 3600
       evaluation = 26
       missing    = "breaching"
+    }
+    removal_blocked = {
+      metric     = "RemovalBlocked"
+      operator   = "GreaterThanThreshold"
+      threshold  = 0
+      period     = 300
+      evaluation = 1
+      missing    = "ignore"
+    }
+    removal_proposed = {
+      metric     = "RemovalProposed"
+      operator   = "GreaterThanThreshold"
+      threshold  = 0
+      period     = 300
+      evaluation = 1
+      missing    = "notBreaching"
     }
   }
 }

@@ -5,9 +5,9 @@
 The current solution creates one customer-managed IPv4 prefix list and a Lambda
 that compares it with AWS's public `ip-ranges.json` publication. The Lambda
 selects every exact IPv4 record whose service is `GLOBALACCELERATOR`, adds any
-missing CIDRs to the prefix list, verifies each update, and retains every
-existing entry. It does not inspect or rewrite individual CIDR rules already in
-an SFTP security group.
+missing CIDRs, and can remove withdrawn Lambda-owned CIDRs after every update is
+verified. Removal is independently gated and bounded. It does not inspect or
+rewrite individual CIDR rules already in an SFTP security group.
 
 The prefix list is populated according to the user's current confirmation. The
 attempt to reference it from the QA SFTP security group failed because AWS
@@ -59,6 +59,7 @@ Approved terraform apply
   └── Shared File Services AWS account
       ├── customer-managed IPv4 prefix list
       ├── reconciliation Lambda and least-privilege IAM role
+      ├── DynamoDB publication watermark and managed-CIDR ownership set
       ├── CloudWatch log group, custom metrics, and alarms
       ├── optional AWS IP-change SNS subscription
       ├── disabled-by-default daily EventBridge rule
@@ -69,6 +70,22 @@ GitHub and Terraform do not run continuously in AWS. Terraform packages the
 Python file and uploads it to Lambda. Lambda is the runtime component. Terraform
 state must use the organization's approved backend; this module does not create
 a state bucket.
+
+## Who changes dry-run versus write mode?
+
+The invoker does not choose. SNS, EventBridge, and a manual Lambda invocation
+all run the same deployed configuration. Terraform sets the Lambda `DRY_RUN`
+environment variable and its IAM policy:
+
+- `dry_run = true`: the function reports drift and IAM contains no
+  `ec2:ModifyManagedPrefixList` permission;
+- `dry_run = false`: an approved Terraform apply adds that permission and the
+  function may modify only the Terraform-created prefix list; and
+- `automatic_removal_enabled = true`: a second explicit gate permits bounded
+  removals. Write mode alone can add, but does not authorize removals.
+
+Changing a local `.tfvars` file does nothing to AWS until an authorized
+Terraform plan/apply updates the deployed function and role.
 
 ## Exact code path
 
@@ -81,19 +98,23 @@ a state bucket.
    CIDR tagged `GLOBALACCELERATOR`.
 4. `_snapshot` reads one stable prefix-list version and all entries attached to
    that version.
-5. `build_plan` calculates:
+5. DynamoDB rejects a feed token older than the highest accepted publication or
+   different bytes under the same token, and records which exact CIDRs this
+   control has adopted so a copied description cannot authorize deletion.
+6. `build_plan` calculates:
    - `additions = published - current`;
-   - `retained = current - published`; and
+   - `removals = current - published`; and
    - utilization of `current ∪ published` against `max_entries`.
-6. In dry-run mode, Lambda logs and reports the plan but its IAM role has no EC2
+7. In dry-run mode, Lambda logs and reports the plan but its IAM role has no EC2
    modify permission.
-7. In write mode, `_modify_and_verify` sends additions in batches of at most 100
+8. In write mode, `_modify_and_verify` sends additions in batches of at most 100
    with `CurrentVersion`, waits for the next version, and verifies the complete
    entry set.
-8. No runtime function constructs `RemoveEntries`. A publication that changes
-   from `{A, B, C}` to `{A, B, D}` produces `{A, B, C, D}`.
-9. `_publish_metrics` records missing desired CIDRs, retained non-feed entries,
-   capacity utilization, and the daily heartbeat.
+9. If automatic removal is enabled and both limits allow it, Lambda removes
+   stale Lambda-owned entries in verified batches. `{A, B, C}` changing to
+   `{A, B, D}` produces `{A, B, D}`.
+10. `_publish_metrics` records exact drift, extra entries, executed/blocked
+   removals, capacity utilization, and the daily heartbeat.
 
 The Lambda modifies only its one prefix list. It never compares the feed with
 direct rules in every SG, never converts direct rules, and never deletes legacy
@@ -125,6 +146,7 @@ explicit approval flag.
 | Existing SG rules were deleted | No; the attachment failed and Terraform did not own the direct rules. |
 | Automatic triggers are currently disabled | Shown in the last captured state; verify live before relying on it. |
 | Deployed Lambda exactly matches current GitHub | Unknown until code hash/environment are queried with fresh credentials. |
+| Guarded automatic removal is deployed/enabled | No; this repository change still requires a reviewed plan/apply, and its default is disabled. |
 | Current SG inbound-rule quota | Unknown; this is the immediate quota fact needed. |
 
 ## The quota calculation
@@ -156,29 +178,25 @@ The supplied evidence showed a confirmed email subscriber on the existing
 responder topic with no subscription filter. That address receives every
 message published to the shared topic, including other systems using it.
 
-The current repository defines four project alarms:
+The current repository defines six project alarms:
 
 | Alarm | Transition to `ALARM` means | Expected operator action |
 |---|---|---|
 | Lambda errors | A reconciliation invocation raised an error. | Inspect the Lambda log. |
 | Drift | A required selected CIDR is still missing after a run. | Check dry-run, IAM, EC2 state, and capacity. |
-| Capacity | The append-only union is at least 85% of maximum. | Review retained entries and quota before resizing. |
+| Capacity | The current population is at least 85% of maximum. | Review feed growth and quota before resizing. |
 | Heartbeat | A daily completion was not observed in the expected window. | Check EventBridge, Lambda permission, and trigger state. |
+| Removal blocked | Proposed removals were disabled or exceeded a limit. | Review the feed and proposed removals before changing gates. |
+| Removal proposed | A removal phase is about to start. | Confirm the feed and SFTP health. The metric is published before EC2 is modified, but alarm evaluation and email delivery are asynchronous. Missing data returns this alarm to OK so a later proposal can create a new transition. |
 
 The topic is configured for both `ALARM` and `OK` state changes. It does not send
 an email for every successful synchronization. The heartbeat alarm's actions
 are disabled while automatic triggers are disabled.
 
-The captured deployed state previously contained an additional
-`RetainedNotInFeed` alarm. The latest repository intentionally makes that an
-informational metric to avoid permanent paging under append-only behavior. A
-Terraform plan must show whether the old alarm will be removed from AWS.
-
-Append-only retention favors availability over revocation: a CIDR withdrawn by
-AWS remains effective until reviewed. Production use requires explicit risk
-acceptance and a recurring review of `RetainedNotInFeed`; if policy requires
-prompt review, alarm on newly retained entries against an approved exception
-baseline while keeping deletion manual.
+Automatic removal favors current-feed accuracy but can revoke access. It is
+disabled by default, rejects unknown/manual or untracked entries, requires spare
+add-before-remove capacity, and stops when either removal limit is exceeded.
+Approved non-feed exceptions belong in a separate list or SG rule.
 
 The AWS-owned `AmazonIpSpaceChanged` SNS topic is different: it wakes Lambda
 when enabled. It does not deliver the responder email.
@@ -187,8 +205,8 @@ when enabled. It does not deliver the responder email.
 
 This is an engineering estimate, not a bill. AWS free-tier usage is shared
 across the account, and enterprise pricing or other workloads may consume it.
-The estimate assumes one daily run, occasional AWS feed-change runs, four custom
-metric series, four standard alarms, 256 MiB Lambda memory, tiny logs, no NAT
+The estimate assumes one daily run, occasional AWS feed-change runs, seven custom
+metric series, six standard alarms, 256 MiB Lambda memory, tiny logs, no NAT
 gateway, and the existing alert topic.
 
 | Component | Expected incremental cost | Basis |
@@ -196,8 +214,9 @@ gateway, and the existing alert topic.
 | Customer-managed prefix list | $0 | AWS states there is no additional prefix-list charge. Capacity affects quota, not price. |
 | SG quota increase and SG reference | $0 | No per-rule or quota-increase fee. |
 | Lambda requests/compute | Usually $0; less than a few cents without free tier | At 30 daily runs, even every run consuming the full 180-second timeout is about 1,350 GB-seconds, approximately $0.023 before free tier; normal runs should be much shorter. |
-| Four CloudWatch custom metrics | $0 if account free allowance remains; otherwise about $0.05/month at one publishing hour per day | First 10 custom metrics are in the CloudWatch free tier; paid first tier is $0.30 per metric-month and prorated by each hour in which data is sent. Four metrics active one hour per day are roughly $0.05/month; every-hour activity would be $1.20. |
-| Four standard CloudWatch alarms | $0 if account free allowance remains; otherwise about $0.40/month | First 10 standard alarm metrics are in the free tier; paid rate is $0.10 per alarm metric-month. |
+| Seven CloudWatch custom metrics | $0 if account free allowance remains; otherwise about $0.09/month at one publishing hour per day | First 10 custom metrics are in the CloudWatch free tier; paid first tier is $0.30 per metric-month and prorated by each hour in which data is sent. |
+| Six standard CloudWatch alarms | $0 if account free allowance remains; otherwise about $0.60/month | First 10 standard alarm metrics are in the free tier; paid rate is $0.10 per alarm metric-month. |
+| DynamoDB watermark item | Normally $0 or negligible | One small pay-per-request item is read per run and written only in write mode; PITR storage is negligible at this size. |
 | CloudWatch Logs | Normally $0 at this volume | First 5 GB is included account-wide; paid examples use $0.50/GB ingestion and $0.03/GB-month archive storage in `us-east-1`. |
 | SNS alert email | Normally $0 | First 1,000 email deliveries and 1 million requests per month are free account-wide; beyond that email delivery is $2 per 100,000. |
 | EventBridge scheduled rule | Effectively $0 at about 30 events/month | The event volume is negligible; confirm against the account's EventBridge usage and pricing. |
@@ -205,11 +224,9 @@ gateway, and the existing alert topic.
 
 If the CloudWatch free allocations are already consumed, the expected direct
 steady-state estimate at roughly one run per day is approximately
-**$0.45–$0.50 per month**, plus negligible logs/SNS/Lambda usage. A deliberately
-conservative every-hour custom-metric upper case is about **$1.60–$1.65 per
-month**. If the allocations remain available, the incremental bill can be
-approximately **$0**. A fifth old alarm would add about $0.10/month until
-removed. Raising the SG quota from its current value to 250 does not change this
+**$0.69–$0.78 per month**, plus negligible logs/SNS/Lambda/DynamoDB usage. If
+the allocations remain available, the incremental bill can be approximately
+**$0**. Raising the SG quota from its current value to 250 does not change this
 estimate.
 
 Official pricing references:
