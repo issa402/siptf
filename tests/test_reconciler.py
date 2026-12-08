@@ -139,6 +139,28 @@ class FeedTests(unittest.TestCase):
             with self.subTest(cidr=cidr), self.assertRaises(ValueError):
                 reconciler.parse_global_accelerator_ipv4(feed(record(cidr)))
 
+    def test_rejects_stale_or_conflicting_publication_watermark(self):
+        current = reconciler.parse_publication(feed(record("3.2.1.0/24")))
+
+        with self.assertRaisesRegex(ValueError, "predates"):
+            reconciler.validate_watermark(
+                {"token": current.token + 1, "sha256": current.sha256},
+                current,
+            )
+        with self.assertRaisesRegex(ValueError, "changed"):
+            reconciler.validate_watermark(
+                {"token": current.token, "sha256": "0" * 64},
+                current,
+            )
+
+    def test_allows_same_publication_retry(self):
+        current = reconciler.parse_publication(feed(record("3.2.1.0/24")))
+
+        reconciler.validate_watermark(
+            {"token": current.token, "sha256": current.sha256},
+            current,
+        )
+
 
 class PlanTests(unittest.TestCase):
     def test_calculates_additions_and_removals(self):
