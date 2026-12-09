@@ -18,6 +18,7 @@ state must use the team's existing approved backend.
 
 Detailed handoff material:
 
+- [Manager presentation guide: current QA architecture, production rollout, and Lucidchart prompt](docs/manager-presentation-guide.md)
 - [Tomorrow handoff: proven QA state, current behavior, and exact-mirror upgrade](docs/tomorrow-handoff.md)
 - [Current implementation, AWS behavior, alerts, quota, and cost](docs/current-implementation.md)
 - [Current roadblock, legacy-list evidence, hypotheses, and decision options](docs/roadblock-and-options.md)
@@ -47,24 +48,28 @@ group rule.
 
 ### Current QA position
 
-The last captured QA evidence showed the following. Treat this as the last
-known state, not a fresh live inventory: the available AWS session credentials
-expired before the current state could be queried again.
+The latest recorded QA session progressed beyond the earlier staged/dry-run
+handoff. Treat this as recorded command-output evidence, not a fresh live
+inventory. Re-run the read-only checks in the manager presentation guide before
+describing it as current.
 
 | Item | Last known QA evidence | Meaning |
 |---|---:|---|
 | Address family | IPv4 only | The supplied direct rules were IPv4 CIDRs; IPv6 is out of scope. |
 | Published Global Accelerator CIDRs | 134 | The desired feed set captured during QA. This number can change. |
 | Prefix-list maximum | 200 | Reserved capacity and SG quota weight, not the current populated count. |
-| Prefix-list population | User reports the feed CIDRs are present | Obtain a fresh machine-readable AWS export before treating this as audited live evidence. |
+| Prefix-list population | 134 captured; zero missing and zero extra | Recheck against the current AWS publication because the feed can change. |
 | Existing direct inbound rules | about 38 | These remain in place during safe overlap. |
 | Prefix-list attachment | Not completed | The manual attempt was rejected by the SG rule quota; no rule was replaced. |
-| Terraform SG attachment | Disabled | `security_group_ids = []` and approval remains false in the safe QA configuration. |
-| Automatic triggers | Disabled in the staged QA configuration | No unattended SNS/daily update should be assumed until a new plan/apply proves it. |
-| Lambda write mode | It must have run in write mode to populate the list | The currently deployed environment and code hash still require a fresh live query. |
+| Terraform SG attachment | None | Recorded output was `security_group_rule_ids = {}`. |
+| Lambda write/removal mode | Write mode; automatic removal enabled with 10 CIDR/10% limits | Recheck the deployed environment and code hash. |
+| Automatic triggers | Enabled in the recorded Phase 4 apply | Recheck the SNS subscription, Lambda permission, and daily EventBridge rule. |
+| DynamoDB baseline | Recorded present | One current token/digest/managed-CIDR item, not one row per invocation. |
 
 No AWS change is made merely by editing or pushing this repository. A reviewed
-`terraform plan` and an authorized `terraform apply` are still required.
+`terraform plan` and an authorized `terraform apply` are still required. See
+the manager presentation guide for the later evidence, repository/live alarm
+mismatch, read-only verification commands, and production exit criteria.
 
 ## Architecture
 
