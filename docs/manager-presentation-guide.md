@@ -103,15 +103,130 @@ invoke the same code and neither can override the deployed safety settings.
 
 ### DynamoDB
 
-DynamoDB holds **one current item per prefix-list ID**, not one item per run.
-That item contains the highest accepted publication token, its SHA-256 digest,
-and the currently tracked Lambda-managed CIDRs. Later successful runs replace
-that logical item with a newer state.
+DynamoDB is the Lambda's persistent safety memory. It is not temporary, it is
+not deleted after a run, and it is not what grants network access.
 
-It does not hold the live prefix-list entries; EC2 does. It does not accumulate
-five rows after five runs. DynamoDB point-in-time recovery provides recoverable
-table history, while EC2 separately versions the prefix list for guarded
-updates.
+Three different things have three different jobs:
+
+| Thing | Where it lives | What it answers |
+|---|---|---|
+| AWS publication `syncToken` | AWS feed and DynamoDB | "Is this AWS publication newer than the last one we accepted?" |
+| Active CIDR entries | EC2 customer-managed prefix list | "Which source networks are currently in the reusable network list?" |
+| Token, feed hash, and `managed_cidrs` | One persistent DynamoDB item | "Is the feed fresh and which desired entries has this control adopted as its managed set?" |
+
+CIDRs do not receive individual IDs from DynamoDB. Lambda discovers a new CIDR
+by comparing the current AWS feed with the current EC2 prefix list:
+
+In the examples below, `A`, `B`, and `C` each stand for one complete IPv4 CIDR.
+
+```text
+desired CIDRs from AWS feed = {A, B, C}
+current CIDRs in EC2 list   = {A, B}
+
+additions = desired - current = {C}
+```
+
+The AWS `syncToken` identifies the complete feed publication, not CIDR `C`.
+DynamoDB remembers the highest accepted token so an older publication cannot
+later undo a newer result.
+
+#### Example across three Lambda runs
+
+**Run 1 — establish the baseline**
+
+```text
+AWS feed token 100: {A, B}
+EC2 prefix list:    {A, B}
+DynamoDB after run: token=100, hash=<hash of feed 100>, managed={A, B}
+```
+
+**Run 2 — AWS adds a CIDR**
+
+```text
+AWS feed token 101: {A, B, C}
+EC2 prefix list:    {A, B}
+Lambda calculates:  additions={C}, removals={}
+```
+
+Lambda sees that token 101 is newer than token 100, adds and verifies `C` in
+EC2, and finishes with token 101 and `managed={A,B,C}` in the same DynamoDB
+item. Internally this is a two-stage state write:
+
+1. Before EC2 reconciliation, Lambda accepts token 101 and its SHA-256 while
+   preserving the prior `managed={A,B}`.
+2. After reconciliation, Lambda saves the final `managed={A,B,C}` set.
+
+If the EC2 update fails between those writes, the newer accepted token/hash can
+remain with the old managed set. A same-token retry is permitted only when the
+downloaded feed has the same hash, allowing the operation to resume safely.
+
+**Run 3 — AWS withdraws a CIDR**
+
+```text
+AWS feed token 102: {A, C}
+EC2 prefix list:    {A, B, C}
+Lambda calculates:  additions={}, removals={B}
+```
+
+Before deleting `B`, Lambda checks that `B` appears in DynamoDB's prior
+`managed_cidrs` and that the removal is within both safety limits. If those
+checks pass, it removes and verifies `B`. As in Run 2, it first accepts token
+102 while preserving the old managed set, then saves `managed={A,C}` after the
+reconciliation finishes.
+
+`managed_cidrs` means the desired feed CIDRs the control has adopted. That can
+include a correctly described desired CIDR that was already present during the
+first write-mode baseline; it is not limited to CIDRs physically inserted by a
+particular Lambda invocation.
+
+#### What is actually stored
+
+There is **one current item keyed by the EC2 prefix-list ID**, similar to:
+
+```json
+{
+  "prefix_list_id": "pl-example",
+  "token": 102,
+  "sha256": "hash-of-the-accepted-aws-publication",
+  "managed_cidrs": ["192.0.2.0/24", "203.0.113.0/24"]
+}
+```
+
+After five runs there are not five application items. A normal write-mode run
+can perform two conditional `PutItem` operations under the same
+`prefix_list_id` key: first accept the token/hash while preserving prior
+ownership, then save the post-reconciliation managed set. Dry-run performs no
+DynamoDB write. Point-in-time recovery can restore earlier table data, and
+CloudWatch Logs provide the run-by-run audit trail, but normal Lambda reads use
+the one current item.
+
+#### What happens if DynamoDB is deleted
+
+- If the **entire table** is deleted, Lambda's first DynamoDB read fails with a
+  table-not-found error. The invocation stops before reconciliation and the
+  Lambda-errors alarm should detect the failure. The table does not recreate or
+  delete itself during an invocation.
+- If the **single state item** is deleted but the table remains, Lambda has no
+  previous token or managed-set baseline. In dry-run it writes nothing. On the
+  next write-mode run, the current code first recreates the token/hash item and
+  then reads EC2. If an EC2 entry fails the ownership-description check, the run
+  stops at that point. If the snapshot passes, Lambda can add missing desired
+  CIDRs, but it blocks every removal because there was no prior
+  `managed_cidrs` set. It then saves the current desired publication as the new
+  managed set.
+- Any pre-existing extra CIDRs are not adopted by that automatic re-baseline.
+  They remain in EC2 but outside `managed_cidrs`, so later automatic runs keep
+  blocking their deletion. State must be restored/explicitly repaired or those
+  extras must be handled through an approved manual recovery.
+- Operationally, if the item disappears, pause the triggers or return to
+  dry-run before recovery. Restore/review the state and EC2 entries rather than
+  relying on the automatic re-baseline without understanding the extras.
+- Terraform creates the table and point-in-time recovery is enabled. The
+  checked-in resource does not currently enable DynamoDB deletion protection,
+  so adding it is a reasonable production-hardening decision.
+
+The short version is: **EC2 stores the working CIDR list; DynamoDB remembers
+which AWS publication and automation-managed set made that list trustworthy.**
 
 ### Terraform and IAM
 
